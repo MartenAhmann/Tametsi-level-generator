@@ -1,4 +1,6 @@
-puzzles
+# puzzles/: generated levels stay local; .gitkeep keeps the empty folder in the repo
+puzzles/*
+!puzzles/.gitkeep
 
 # Tametsi generator: generated / user-local files
 # latest.puz: written by writer.py on every run

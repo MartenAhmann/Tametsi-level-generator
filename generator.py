@@ -69,6 +69,8 @@ def _report_timeouts(results, time_limit):
   subprocess has no console and so can leave the workers' stdout broken. The main
   process's stdout always reaches the terminal and the GUI's output log.
   """
+  if not time_limit:
+    return
   for _ in range(sum(r[2].get('timed_out', 0) for r in results)):
     print(f'Worker solve timed out after {time_limit:g}s; candidate skipped.', flush=True)
 
@@ -236,6 +238,7 @@ def _trial_one(probabilities):
     scored, result = score_candidate(board, revealed, constraints, candidate, score_method, time_limit=time_limit)
     if result and result.get('timed_out'):
       timeouts += 1
+      break  # pathologically slow region; stop retrying so one trial stays ~<= time_limit
     if scored > 0:
       break
 

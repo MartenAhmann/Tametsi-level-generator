@@ -180,8 +180,9 @@ def custom_shape_data(shape):
   if kind == 'octagon':
     # Octagons on an (x, y) grid plus the auto-generated square connectors
     # (one diamond wherever four octagons meet); mirrors _masked_octagon_grid
-    # in templater.py. The connectors are neutral and never revealed/colored.
-    return _octagon_shape_data(cells, tile_size)
+    # in templater.py. A connector can carry a color and/or start-revealed
+    # override (stored under the shape's `connectors` key).
+    return _octagon_shape_data(cells, tile_size, shape.get('connectors', []))
 
   if kind == 'hexagon':
     # Pointy-top hexagons from axial (q, r); mirrors _masked_hex_grid in
@@ -217,11 +218,14 @@ def custom_shape_data(shape):
   return dict(nodes=nodes, colors=colors)
 
 
-def _octagon_shape_data(cells, tile_size):
+def _octagon_shape_data(cells, tile_size, connectors=None):
   """Solver-free render-data for a custom octagon shape (preview only).
 
   `cells` is a list of (x, y, revealed, color). Draws each placed octagon plus a
   small diamond connector in every diagonal gap whose four octagons are present.
+  `connectors` is the shape's optional list of {x, y, color, revealed} connector
+  overrides (color and/or start-revealed), keyed by the top-left octagon (x, y)
+  of the four around it.
   """
   min_x = min(x for x, _y, _r, _c in cells)
   min_y = min(y for _x, y, _r, _c in cells)
@@ -236,6 +240,15 @@ def _octagon_shape_data(cells, tile_size):
   sq_points = '{},{},{},{},{},{},{},{}'.format(0, -sc, sc, 0, 0, sc, -sc, 0)
 
   present = {(x - min_x, y - min_y) for x, y, _r, _c in cells}
+  conn_color = {}
+  conn_revealed = set()
+  for conn in connectors or []:
+    key = (conn['x'] - min_x, conn['y'] - min_y)
+    name = conn.get('color')
+    if name:
+      conn_color[key] = str(name).upper()
+    if conn.get('revealed'):
+      conn_revealed.add(key)
   nodes = []
   color_groups = {}
   for index, (x, y, revealed, color) in enumerate(cells):
@@ -251,7 +264,10 @@ def _octagon_shape_data(cells, tile_size):
     if (nx + 1, ny) in present and (nx, ny + 1) in present and (nx + 1, ny + 1) in present:
       nodes.append(dict(
         id=cid, neighbors=[], position=(nx * D + a, ny * D + a),
-        points=sq_points, revealed=False))
+        points=sq_points, revealed=(nx, ny) in conn_revealed))
+      name = conn_color.get((nx, ny))
+      if name:
+        color_groups.setdefault(name, []).append(cid)
       cid += 1
 
   colors = [dict(ids=color_groups[name], color=name, is_dark=False)

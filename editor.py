@@ -99,6 +99,14 @@ class LevelEditor(tk.Toplevel):
     self.cells = {}
     # cell key -> color NAME, for the subset of placed cells that are painted.
     self.colors = {}
+    # Octagon shapes only: (x, y) top-left octagon -> color NAME for the subset
+    # of auto-generated square connectors the player has painted. Connectors are
+    # derived (never placed or erased), so only overrides are stored: a color
+    # (conn_colors) and/or a start-revealed flag (conn_revealed, a set of the
+    # same (x, y) keys). A stale entry (whose four octagons are no longer all
+    # present) is ignored when drawing and dropped on save.
+    self.conn_colors = {}
+    self.conn_revealed = set()
     self.tool = tk.StringVar(value=TOOL_PLACE)
     self.name_var = tk.StringVar(value='')
     self.status_var = tk.StringVar(value='')
@@ -308,7 +316,9 @@ class LevelEditor(tk.Toplevel):
     exactly when the drawing is the same, so it is the basis of the dirty check."""
     return (self.shape_type,
             frozenset(self.cells.items()),
-            frozenset(self.colors.items()))
+            frozenset(self.colors.items()),
+            frozenset(self._live_connector_colors().items()),
+            frozenset(self._live_connector_revealed()))
 
   def has_unsaved_changes(self):
     """True when the drawing differs from the baseline captured at open time
@@ -338,6 +348,8 @@ class LevelEditor(tk.Toplevel):
     self.shape_type = kind
     self.cells.clear()
     self.colors.clear()
+    self.conn_colors.clear()
+    self.conn_revealed.clear()
     self._last_cell = None
     self._refresh_shape_thumbs()
     self._refresh_place_entry()
@@ -463,8 +475,46 @@ class LevelEditor(tk.Toplevel):
   def _cell_at(self, event):
     if self.shape_type == custom_levels.SHAPE_HEXAGON:
       return self._hex_cell_at(event)
-    # Octagons share the square shape's integer (x, y) grid.
+    if self.shape_type == custom_levels.SHAPE_OCTAGON:
+      return self._oct_cell_at(event)
     return self._square_cell_at(event)
+
+  def _oct_cell_at(self, event):
+    """Octagon-grid hit test. A click in a diagonal gap whose four octagons are
+    all present (inside the small connector diamond) returns the connector key
+    ('sq', x, y), with (x, y) the top-left of those four octagons; anything else
+    returns the octagon cell under the click (the same integer (x, y) grid the
+    square shape uses)."""
+    half = CELL_PX / 2
+    px = self.canvas.canvasx(event.x)
+    py = self.canvas.canvasy(event.y)
+    # The nearest grid corner (in cell units); the connector centered there has
+    # top-left octagon (gx - 1, gy - 1).
+    gx = round(px / CELL_PX)
+    gy = round(py / CELL_PX)
+    x, y = gx - 1, gy - 1
+    if self._connector_exists(x, y):
+      # Inside the drawn diamond (|dx| + |dy| <= its half-extent)?
+      if abs(px - gx * CELL_PX) + abs(py - gy * CELL_PX) <= OCT_CUT * half:
+        return ('sq', x, y)
+    return self._square_cell_at(event)
+
+  def _connector_exists(self, x, y):
+    """True when the four octagons around the connector with top-left (x, y) are
+    all placed (the only time a connector is drawn / generated)."""
+    return ((x, y) in self.cells and (x + 1, y) in self.cells
+            and (x, y + 1) in self.cells and (x + 1, y + 1) in self.cells)
+
+  def _live_connector_colors(self):
+    """Connector color overrides whose connector still exists (stale entries,
+    left behind when an octagon is erased, are filtered out)."""
+    return {(x, y): color for (x, y), color in self.conn_colors.items()
+            if self._connector_exists(x, y)}
+
+  def _live_connector_revealed(self):
+    """Start-revealed connectors whose connector still exists (stale entries are
+    filtered out, mirroring _live_connector_colors)."""
+    return {(x, y) for (x, y) in self.conn_revealed if self._connector_exists(x, y)}
 
   def _square_cell_at(self, event):
     x = int(self.canvas.canvasx(event.x)) // CELL_PX
@@ -484,6 +534,9 @@ class LevelEditor(tk.Toplevel):
 
   def _apply(self, cell, tool):
     if cell is None:
+      return
+    if isinstance(cell, tuple) and len(cell) == 3 and cell[0] == 'sq':
+      self._apply_connector(cell, tool)
       return
     if tool == TOOL_PLACE:
       # Place a plain, unrevealed tile: painting over a revealed or colored cell
@@ -506,6 +559,34 @@ class LevelEditor(tk.Toplevel):
       if cell not in self.cells:
         self.cells[cell] = False
       self.colors[cell] = tool[len(COLOR_TOOL_PREFIX):]
+    self._redraw()
+    self._update_status()
+
+  def _apply_connector(self, cell, tool):
+    """Apply a tool to an auto-generated square connector (cell = ('sq', x, y)).
+
+    A connector is derived from its four octagons, so it cannot be created or
+    deleted: erase / right-click is a no-op (it stays as long as the four
+    octagons do, which is what keeps it from being deletable). Its overrides work
+    like an octagon's: Reveal marks it start-revealed, a color tool paints it,
+    'No color' strips the paint, and Place resets it to plain (un-revealed,
+    un-painted) without removing it."""
+    key = (cell[1], cell[2])
+    if tool == TOOL_REVEAL:
+      self.conn_revealed.add(key)
+    elif tool == TOOL_PLACE:
+      # Reset to a plain connector, like Place resets an octagon, but keep it.
+      if key not in self.conn_revealed and key not in self.conn_colors:
+        return  # already plain; nothing changed, so skip the redraw
+      self.conn_revealed.discard(key)
+      self.conn_colors.pop(key, None)
+    elif tool == TOOL_NOCOLOR:
+      if self.conn_colors.pop(key, None) is None:
+        return  # no paint to strip; nothing changed, so skip the redraw
+    elif tool.startswith(COLOR_TOOL_PREFIX):
+      self.conn_colors[key] = tool[len(COLOR_TOOL_PREFIX):]
+    else:
+      return  # erase does nothing to a connector (it cannot be deleted)
     self._redraw()
     self._update_status()
 
@@ -584,13 +665,23 @@ class LevelEditor(tk.Toplevel):
         self.canvas.create_polygon(self._oct_poly(cx, cy, half),
                                    fill=BG, outline=GRID_LINE, width=1)
     # Auto-generated square connectors where four octagons meet (the generator
-    # adds these; they are shown so the final shape is clear while drawing).
+    # adds these; they are shown so the final shape is clear while drawing). The
+    # player can paint a color onto one; it still cannot be erased while all four
+    # octagons remain.
     for (x, y) in self.cells:
       if ((x + 1, y) in self.cells and (x, y + 1) in self.cells
           and (x + 1, y + 1) in self.cells):
         cx, cy = (x + 1) * CELL_PX, (y + 1) * CELL_PX
-        self.canvas.create_polygon(self._oct_conn_poly(cx, cy, half, 0.92),
-                                   fill=TILE, outline=BG, width=1)
+        color = self.conn_colors.get((x, y))
+        revealed = (x, y) in self.conn_revealed
+        fill = self._fill_for(revealed, color)
+        if revealed and color:
+          self.canvas.create_polygon(
+            self._oct_conn_poly(cx, cy, half, 0.92),
+            fill=fill, outline=COLOR_HEX.get(color, BG), width=2)
+        else:
+          self.canvas.create_polygon(self._oct_conn_poly(cx, cy, half, 0.92),
+                                     fill=fill, outline=BG, width=1)
     # Placed octagons, inset slightly so the seams show.
     for (x, y), revealed in self.cells.items():
       cx, cy = x * CELL_PX + half, y * CELL_PX + half
@@ -613,8 +704,8 @@ class LevelEditor(tk.Toplevel):
 
   def _update_status(self):
     total = len(self.cells)
-    revealed = sum(1 for r in self.cells.values() if r)
-    colored = len(self.colors)
+    revealed = sum(1 for r in self.cells.values() if r) + len(self._live_connector_revealed())
+    colored = len(self.colors) + len(self._live_connector_colors())
     self.status_var.set(f'{total} tiles, {revealed} revealed, {colored} colored')
 
   # -- Actions ----------------------------------------------------------------
@@ -635,6 +726,8 @@ class LevelEditor(tk.Toplevel):
       self._load_hex_cells(cells)
     else:
       self._load_square_cells(cells)
+    if kind == custom_levels.SHAPE_OCTAGON:
+      self._load_connectors(data.get('connectors', []), cells)
     self.name_var.set(name)
     self.title(f'Level Editor - {name}')
 
@@ -650,6 +743,23 @@ class LevelEditor(tk.Toplevel):
     }
     self.colors = {
       (c['x'] + dx, c['y'] + dy): c['color'] for c in cells if c.get('color')
+    }
+
+  def _load_connectors(self, connectors, cells):
+    # Connectors are stored by the top-left octagon's absolute (x, y); shift them
+    # by the same offset _load_square_cells applied to the octagon cells so they
+    # still line up on the editor grid.
+    xs = [c['x'] for c in cells]
+    ys = [c['y'] for c in cells]
+    dx = self._fit_offset(xs, GRID_COLS)
+    dy = self._fit_offset(ys, GRID_ROWS)
+    self.conn_colors = {
+      (c['x'] + dx, c['y'] + dy): c['color']
+      for c in connectors if c.get('color')
+    }
+    self.conn_revealed = {
+      (c['x'] + dx, c['y'] + dy)
+      for c in connectors if c.get('revealed')
     }
 
   def _load_hex_cells(self, cells):
@@ -694,6 +804,8 @@ class LevelEditor(tk.Toplevel):
       return
     self.cells.clear()
     self.colors.clear()
+    self.conn_colors.clear()
+    self.conn_revealed.clear()
     self._last_cell = None
     self._redraw()
     self._update_status()
@@ -725,8 +837,16 @@ class LevelEditor(tk.Toplevel):
 
     cells = [(x, y, revealed, self.colors.get((x, y)))
              for (x, y), revealed in self.cells.items()]
+    # Only octagon shapes have connectors; store every one that still exists and
+    # carries an override - a color and/or start-revealed (stale entries left
+    # behind by an erased octagon are dropped by the _live_* filters).
+    live_colors = self._live_connector_colors()
+    live_revealed = self._live_connector_revealed()
+    connectors = [(x, y, live_colors.get((x, y)), (x, y) in live_revealed)
+                  for (x, y) in set(live_colors) | live_revealed]
     try:
-      path = custom_levels.save_shape(name, cells, shape=self.shape_type)
+      path = custom_levels.save_shape(name, cells, shape=self.shape_type,
+                                      connectors=connectors)
     except (OSError, ValueError) as error:
       self._show_message('Save failed', str(error))
       return

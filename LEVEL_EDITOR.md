@@ -250,6 +250,19 @@ Der Editor kann jetzt auch **oktagonale** Level bauen (neben Quadrat und Sechsec
   Quadrate (gleiche Klick-/Lade-Logik); gezeichnet werden Oktagon-Polygone plus
   die Connector-Diamanten in Lücken mit vier Oktagonen. „Square tile" wird im
   Oktagon-Modus zu „Octagon tile". Formwechsel leert die Zeichnung.
+- **Connector-Overrides (Farbe + aufgedeckt).** Die automatisch erzeugten Quadrate
+  zwischen den Oktagonen sind vom Spieler überschreibbar: ein Farb-Tool färbt den
+  Diamanten, „Revealed start" markiert ihn als zu Beginn aufgedeckt, „No color"
+  nimmt die Farbe weg und „Place" setzt ihn wieder auf schlicht zurück (ohne ihn zu
+  entfernen). **Löschen geht nicht**, solange das Quadrat von allen vier Seiten an
+  ein Oktagon grenzt – es existiert ja nur dann; erst das Entfernen eines
+  angrenzenden Oktagons lässt den Connector verschwinden. Gespeichert werden die
+  Overrides unter dem neuen, optionalen JSON-Schlüssel `connectors`
+  (`[{x, y, color, revealed}]`, mit `(x, y)` = linkes oberes der vier Oktagone; nur
+  Connector mit mindestens einem Override werden abgelegt); alte Dateien ohne
+  diesen Schlüssel bleiben lesbar. `templater.custom` ordnet Farbe und Revealed-Flag
+  der Connector-Id `('sq', x, y)` zu, `render.custom_shape_data` zeichnet den
+  Diamanten entsprechend gefärbt/abgedunkelt in der Vorschau.
 
 **Verifiziert:** Oktagon-Shape → `make`/`render` (`check_template` sauber: 13 Zellen
 für 3×3 Oktagone + 4 Connector, symmetrische Nachbarschaft, 12/12 gelöst) →

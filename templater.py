@@ -1224,8 +1224,18 @@ def custom(compressed, filename):
     norm = lambda cell: (cell['x'] - min_x, cell['y'] - min_y)
 
   num = len(id_of)
-  revealed = sorted(id_of[norm({'x': x, 'y': y})] for x, y in revealed_coords
-                    if norm({'x': x, 'y': y}) in id_of)
+  revealed_ids = {id_of[norm({'x': x, 'y': y})] for x, y in revealed_coords
+                  if norm({'x': x, 'y': y}) in id_of}
+  if kind == 'octagon':
+    # Auto-generated connectors the player marked to start revealed. Their id is
+    # keyed ('sq', x, y) by _masked_octagon_grid (normalised like the octagons).
+    for conn in shape.get('connectors', []):
+      if not conn.get('revealed'):
+        continue
+      coord = ('sq', conn['x'] - min_x, conn['y'] - min_y)
+      if coord in id_of:
+        revealed_ids.add(id_of[coord])
+  revealed = sorted(revealed_ids)
 
   # Color hints: group the editor's painted cells by color name, then turn each
   # group into a color region plus a placeholder count constraint. replace_cells
@@ -1239,6 +1249,18 @@ def custom(compressed, filename):
     coord = norm(cell)
     if coord in id_of:
       color_groups.setdefault(str(name).upper(), []).append(id_of[coord])
+  if kind == 'octagon':
+    # Colors the player painted onto auto-generated connectors. Their id is keyed
+    # ('sq', x, y) by _masked_octagon_grid, with (x, y) the top-left octagon of
+    # the four surrounding the connector (normalised to the origin like the
+    # octagon cells above).
+    for conn in shape.get('connectors', []):
+      name = conn.get('color')
+      if not name:
+        continue
+      coord = ('sq', conn['x'] - min_x, conn['y'] - min_y)
+      if coord in id_of:
+        color_groups.setdefault(str(name).upper(), []).append(id_of[coord])
   colors = []
   for name in sorted(color_groups):
     ids = sorted(color_groups[name])

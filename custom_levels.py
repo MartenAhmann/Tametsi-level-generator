@@ -61,7 +61,8 @@ SHAPE_OCTAGON = 'octagon'
 SHAPES = (SHAPE_SQUARE, SHAPE_HEXAGON, SHAPE_OCTAGON)
 
 
-def save_shape(name, cells, tile_size=DEFAULT_TILE_SIZE, shape=SHAPE_SQUARE):
+def save_shape(name, cells, tile_size=DEFAULT_TILE_SIZE, shape=SHAPE_SQUARE,
+               connectors=None):
   """Write a custom shape to CUSTOM_DIR/<name>.json and return its path.
 
   `cells` is an iterable of (x, y, revealed[, color]) tuples: grid coordinates, a
@@ -73,6 +74,15 @@ def save_shape(name, cells, tile_size=DEFAULT_TILE_SIZE, shape=SHAPE_SQUARE):
   normalises them when it builds the board, so the absolute offset does not
   matter. The `color` field is optional, so files written without it stay
   readable by older loaders (the schema version is unchanged).
+
+  `connectors` (octagon shapes only) is an optional iterable of
+  (x, y, color, revealed) tuples recording a color the player painted onto an
+  auto-generated square connector and/or that the connector starts revealed;
+  (x, y) is the top-left octagon of the four that surround the connector. The
+  connector itself is still derived, not stored - only these overrides are, and
+  only for connectors that actually carry one. Like `color`, the whole
+  `connectors` key is optional, so files written without it stay readable by
+  older loaders.
   """
   if not is_valid_name(name):
     raise ValueError(f'invalid custom level name: {name!r}')
@@ -87,11 +97,22 @@ def save_shape(name, cells, tile_size=DEFAULT_TILE_SIZE, shape=SHAPE_SQUARE):
     out_cells.append(dict(
       x=int(x), y=int(y), revealed=bool(revealed),
       color=(str(color) if color else None)))
+  out_connectors = []
+  for conn in connectors or []:
+    x, y = conn[0], conn[1]
+    color = conn[2] if len(conn) > 2 else None
+    revealed = bool(conn[3]) if len(conn) > 3 else False
+    if not color and not revealed:
+      continue  # a plain connector is derived automatically; nothing to store
+    out_connectors.append(dict(
+      x=int(x), y=int(y),
+      color=(str(color) if color else None), revealed=revealed))
   data = dict(
     version=SCHEMA_VERSION,
     shape=shape,  # 'square', 'hexagon' or 'octagon' (extension point for more)
     tile_size=int(tile_size),
     cells=out_cells,
+    connectors=out_connectors,
   )
   path = shape_path(name)
   with open(path, 'w', encoding='utf-8') as file:
@@ -115,11 +136,28 @@ def load_shape(path):
       color=(str(color) if color else None),
     ))
 
+  # Connector overrides - color and/or start-revealed (octagon shapes only);
+  # absent in older files. A connector with neither override is derived, not
+  # stored, so skip it if one slipped in.
+  connectors = []
+  for conn in data.get('connectors', []):
+    color = conn.get('color')
+    revealed = bool(conn.get('revealed', False))
+    if not color and not revealed:
+      continue
+    connectors.append(dict(
+      x=int(conn['x']),
+      y=int(conn['y']),
+      color=(str(color) if color else None),
+      revealed=revealed,
+    ))
+
   return dict(
     version=int(data.get('version', SCHEMA_VERSION)),
     shape=str(data.get('shape', 'square')),
     tile_size=int(data.get('tile_size', DEFAULT_TILE_SIZE)),
     cells=cells,
+    connectors=connectors,
   )
 
 

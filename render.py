@@ -164,8 +164,9 @@ def render_file(puz_path, out_path=None, px=512):
 def custom_shape_data(shape):
   """Build render-data (nodes + color hints) for a custom editor shape dict.
 
-  Draws the square tiles only - no solver, no mines - so it is fast enough for
-  live previews while editing. Revealed cells get the dimmed fill (like the
+  Draws the tiles only (square, hexagon or octagon, per the shape's `shape`
+  field) - no solver, no mines - so it is fast enough for live previews while
+  editing. Revealed cells get the dimmed fill (like the
   bonus-level renders), painted cells their color's fill, everything else the
   neutral fill. `shape` is a dict as returned by custom_levels.load_shape().
   """
@@ -175,6 +176,12 @@ def custom_shape_data(shape):
            for c in shape['cells']]
   if not cells:
     return dict(nodes=[], colors=[])
+
+  if kind == 'octagon':
+    # Octagons on an (x, y) grid plus the auto-generated square connectors
+    # (one diamond wherever four octagons meet); mirrors _masked_octagon_grid
+    # in templater.py. The connectors are neutral and never revealed/colored.
+    return _octagon_shape_data(cells, tile_size)
 
   if kind == 'hexagon':
     # Pointy-top hexagons from axial (q, r); mirrors _masked_hex_grid in
@@ -205,6 +212,48 @@ def custom_shape_data(shape):
     ))
     if color:
       color_groups.setdefault(str(color).upper(), []).append(index)
+  colors = [dict(ids=color_groups[name], color=name, is_dark=False)
+            for name in sorted(color_groups)]
+  return dict(nodes=nodes, colors=colors)
+
+
+def _octagon_shape_data(cells, tile_size):
+  """Solver-free render-data for a custom octagon shape (preview only).
+
+  `cells` is a list of (x, y, revealed, color). Draws each placed octagon plus a
+  small diamond connector in every diagonal gap whose four octagons are present.
+  """
+  min_x = min(x for x, _y, _r, _c in cells)
+  min_y = min(y for _x, y, _r, _c in cells)
+  a = tile_size / 2.0
+  cut = 0.59 * a
+  h = a - cut
+  D = float(tile_size)
+  shrink = 0.97
+  sa, sh, sc = a * shrink, h * shrink, cut * shrink
+  oct_points = '{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}'.format(
+    sh, -sa, sa, -sh, sa, sh, sh, sa, -sh, sa, -sa, sh, -sa, -sh, -sh, -sa)
+  sq_points = '{},{},{},{},{},{},{},{}'.format(0, -sc, sc, 0, 0, sc, -sc, 0)
+
+  present = {(x - min_x, y - min_y) for x, y, _r, _c in cells}
+  nodes = []
+  color_groups = {}
+  for index, (x, y, revealed, color) in enumerate(cells):
+    nx, ny = x - min_x, y - min_y
+    nodes.append(dict(
+      id=index, neighbors=[], position=(nx * D, ny * D),
+      points=oct_points, revealed=revealed))
+    if color:
+      color_groups.setdefault(str(color).upper(), []).append(index)
+
+  cid = len(cells)
+  for (nx, ny) in sorted(present, key=lambda xy: (xy[1], xy[0])):
+    if (nx + 1, ny) in present and (nx, ny + 1) in present and (nx + 1, ny + 1) in present:
+      nodes.append(dict(
+        id=cid, neighbors=[], position=(nx * D + a, ny * D + a),
+        points=sq_points, revealed=False))
+      cid += 1
+
   colors = [dict(ids=color_groups[name], color=name, is_dark=False)
             for name in sorted(color_groups)]
   return dict(nodes=nodes, colors=colors)

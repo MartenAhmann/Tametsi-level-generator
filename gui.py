@@ -24,7 +24,8 @@ import custom_levels
 
 try:
   import tkinter as tk
-  from tkinter import ttk, filedialog, messagebox
+  from tkinter import ttk, filedialog
+  import modal
 except ImportError:  # the core (without the window) stays importable
   tk = None
 
@@ -716,16 +717,16 @@ class App:
 
   def delete_custom(self, name):
     """Delete a saved custom shape (with confirmation) and refresh the picker."""
-    if not messagebox.askyesno(
+    if not self._ask_yes_no(
         'Delete custom shape',
         f'Delete the custom shape "{name}"? This cannot be undone.',
-        parent=self._picker or self.root):
+        over=self._picker or self.root):
       return
     try:
       custom_levels.delete_shape(name)
     except (OSError, ValueError) as error:
-      messagebox.showerror('Delete failed', str(error),
-                           parent=self._picker or self.root)
+      self._show_message('Delete failed', str(error),
+                         over=self._picker or self.root)
       return
     self._thumb_cache.pop(custom_levels.render_path_for(name), None)
     # If the deleted shape was the current selection, clear it.
@@ -768,7 +769,8 @@ class App:
     try:
       import editor
     except Exception as error:  # noqa: BLE001 - surface an import problem in the window
-      messagebox.showerror('Editor unavailable', str(error))
+      self._show_message('Editor unavailable', str(error),
+                         over=self._picker or self.root)
       return
     center_over = self._picker if (self._picker is not None
                                    and self._picker.winfo_exists()) else None
@@ -837,13 +839,13 @@ class App:
       size = self.file_var.get().strip().strip('"')
       if not os.path.isfile(size):
         what = 'custom shape' if template == 'custom' else '.puz file'
-        messagebox.showerror('File missing', f'Please choose an existing {what} first.')
+        self._show_message('File missing', f'Please choose an existing {what} first.')
         return
       size = os.path.abspath(size)
     else:
       size = self._int(self.size_var, 0)
       if size < 2:
-        messagebox.showerror('Invalid size', 'Please enter a size of at least 2.')
+        self._show_message('Invalid size', 'Please enter a size of at least 2.')
         return
 
     # Templates in DEPTH_TEMPLATES take a second argument; file-based ones never do.
@@ -865,7 +867,7 @@ class App:
     try:
       self.runner.start()
     except OSError as error:
-      messagebox.showerror('Start failed', str(error))
+      self._show_message('Start failed', str(error))
       self.runner = None
       return
 
@@ -882,7 +884,7 @@ class App:
   def on_write(self):
     selection = self.tree.selection()
     if not selection:
-      messagebox.showinfo('No level selected', 'Please select a level in the list first.')
+      self._show_message('No level selected', 'Please select a level in the list first.')
       return
     if not self.run_info:
       return
@@ -892,7 +894,7 @@ class App:
     copy = self.copy_var.get()
     game_dir = self.game_dir_var.get().strip()
     if copy and not game_dir:
-      messagebox.showerror('Game folder missing', 'Please enter the Tametsi folder or turn off copying.')
+      self._show_message('Game folder missing', 'Please enter the Tametsi folder or turn off copying.')
       return
 
     self.save_settings()
@@ -940,6 +942,32 @@ class App:
 
     self.root.after(200, self.poll)
 
+  def _modal(self, title, message, buttons=(('OK', None),), default_index=0,
+             over=None):
+    """A small modal dialog centered over its parent window (not the screen).
+
+    Thin wrapper over the shared modal.show_modal (the same implementation the
+    level editor uses). `over` is the window to center on and defaults to the
+    main window; pass the picker for dialogs raised while it is open. The wait is
+    anchored on the main window so it still returns if `over` is destroyed while
+    the dialog is open."""
+    parent = over if over is not None else self.root
+    try:
+      if not parent.winfo_exists():
+        parent = self.root
+    except tk.TclError:
+      parent = self.root
+    return modal.show_modal(parent, title, message, buttons, default_index,
+                            wait_with=self.root)
+
+  def _show_message(self, title, message, over=None):
+    """Modal information / error dialog centered over its parent window."""
+    self._modal(title, message, over=over)
+
+  def _ask_yes_no(self, title, message, over=None):
+    """Modal Yes/No question centered over its parent window; returns True/False."""
+    return self._modal(title, message, [('Yes', True), ('No', False)], over=over)
+
   def handle(self, event):
     kind = event[0]
 
@@ -968,7 +996,7 @@ class App:
       else:
         self.status_var.set(f'Generator finished (code {code}). See the output box for details.')
         if code:
-          messagebox.showerror('Generator error', 'The generator exited unexpectedly. See the "Output" box for details.')
+          self._show_message('Generator error', 'The generator exited unexpectedly. See the "Output" box for details.')
 
     elif kind == 'written':
       _, path, dest = event
@@ -976,17 +1004,17 @@ class App:
       if dest:
         self.log_line(f'Level copied to: {dest}')
         self.status_var.set('Level created and copied. Restart Tametsi.')
-        messagebox.showinfo('Done', f'The level was copied to\n{dest}\n\nRestart Tametsi to see it.')
+        self._show_message('Done', f'The level was copied to\n{dest}\n\nRestart Tametsi to see it.')
       else:
         self.log_line(f'Level saved: {path}')
         self.status_var.set('Level created.')
-        messagebox.showinfo('Done', f'The level was saved:\n{path}')
+        self._show_message('Done', f'The level was saved:\n{path}')
 
     elif kind == 'error':
       self.write_button.configure(state='normal')
       self.status_var.set('Error while creating the level.')
       self.log_line(event[1])
-      messagebox.showerror('Error', event[1])
+      self._show_message('Error', event[1])
 
 
 def main():

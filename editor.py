@@ -6,10 +6,14 @@ it. You only draw the shape and mark which cells start revealed - the generator
 places the mines later, when the saved shape is chosen in the "Custom" category
 of the picker.
 
-The tile shape can be square or hexagonal, chosen with the picker above the name
-field. Square cells use (x, y) grid coordinates with 8-way adjacency; hexagonal
-cells use axial (q, r) coordinates with 6-way adjacency. Both are saved through
-custom_levels.save_shape and turned into a board by the 'custom' template.
+The tile shape can be square, hexagonal or octagonal, chosen with the picker
+above the name field. Square cells use (x, y) grid coordinates with 8-way
+adjacency; hexagonal cells use axial (q, r) coordinates with 6-way adjacency;
+octagonal cells use (x, y) grid coordinates with 4-way adjacency, and the small
+square connector tiles in the diagonal gaps are added automatically (by the
+generator) wherever four octagons meet, so only the octagons are drawn and saved.
+All are saved through custom_levels.save_shape and turned into a board by the
+'custom' template.
 
 Pure tkinter: no Pillow needed to build or save a shape. Saving a preview
 thumbnail is best-effort and simply skipped if the renderer is unavailable.
@@ -21,6 +25,7 @@ import tkinter as tk
 from tkinter import ttk
 
 import custom_levels
+import modal
 
 # Square grid shown in the editor. Shapes may use any part of it; coordinates are
 # normalised to the origin on save, so the absolute offset does not matter.
@@ -37,6 +42,13 @@ CANVAS_H = GRID_ROWS * CELL_PX
 # screen pixels; the honeycomb that fits the canvas is computed from it.
 SQRT3 = 3 ** 0.5
 HEX_R = 20.0
+
+# Octagonal grid. Octagons sit on the same integer (x, y) square grid as the
+# square shape (one per CELL_PX cell); the corner cut is a fraction of the
+# half-width, matching templater._masked_octagon_grid, so the editor preview and
+# the generated board agree. Square connectors appear in the diagonal gaps where
+# four octagons meet.
+OCT_CUT = 0.59
 
 # Colors, roughly matching render.py's board palette.
 BG = '#140023'
@@ -242,7 +254,7 @@ class LevelEditor(tk.Toplevel):
     ttk.Radiobutton(row, text=label, value=value, variable=self.tool).pack(side='left')
 
   def _build_shape_picker(self, parent):
-    """Two clickable thumbnails (square / hexagon) that choose the tile shape."""
+    """Clickable thumbnails (square / hexagon / octagon) choosing the tile shape."""
     ttk.Separator(parent, orient='horizontal').pack(fill='x', pady=6)
     ttk.Label(parent, text='Tile shape').pack(anchor='w')
     row = ttk.Frame(parent)
@@ -250,9 +262,10 @@ class LevelEditor(tk.Toplevel):
 
     self.shape_thumbs = {}
     for kind, label in ((custom_levels.SHAPE_SQUARE, 'Square'),
-                        (custom_levels.SHAPE_HEXAGON, 'Hexagon')):
+                        (custom_levels.SHAPE_HEXAGON, 'Hexagon'),
+                        (custom_levels.SHAPE_OCTAGON, 'Octagon')):
       cell = ttk.Frame(row)
-      cell.pack(side='left', padx=(0, 10))
+      cell.pack(side='left', padx=(0, 8))
       thumb = tk.Canvas(cell, width=46, height=46, background=BG,
                         highlightthickness=1, highlightbackground=GRID_LINE,
                         cursor='hand2')
@@ -264,8 +277,9 @@ class LevelEditor(tk.Toplevel):
       self.shape_thumbs[kind] = thumb
 
     ttk.Label(parent,
-              text='Choose a square or hexagonal board. Switching shapes clears '
-                   'the current drawing.',
+              text='Choose a square, hexagonal or octagonal board. For octagons '
+                   'the square connector tiles are added automatically where four '
+                   'octagons meet. Switching shapes clears the current drawing.',
               foreground='#888', wraplength=160, justify='left').pack(
                 anchor='w', pady=(4, 0))
 
@@ -274,52 +288,9 @@ class LevelEditor(tk.Toplevel):
   def _modal(self, title, message, buttons, default_index=0):
     """A small modal dialog centered over the editor (not the screen).
 
-    The native tk message boxes ignore the parent position on some systems and
-    pop up at the monitor center, so we draw our own and place it over the editor
-    with the usual withdraw -> compute-from-parent -> deiconify dance. `buttons`
-    is a list of (label, value); returns the chosen value (the last button's
-    value if the window is just closed). Coordinates are not clamped to >= 0, so
-    a secondary monitor at negative coordinates still works."""
-    result = {'value': buttons[-1][1]}
-    dlg = tk.Toplevel(self)
-    dlg.withdraw()
-    dlg.title(title)
-    dlg.transient(self)
-    dlg.resizable(False, False)
-
-    frame = ttk.Frame(dlg, padding=16)
-    frame.pack(fill='both', expand=True)
-    ttk.Label(frame, text=message, wraplength=320, justify='left').pack(
-      anchor='w', pady=(0, 14))
-    btn_row = ttk.Frame(frame)
-    btn_row.pack(anchor='e')
-
-    def choose(value):
-      result['value'] = value
-      dlg.destroy()
-
-    widgets = []
-    for label, value in buttons:
-      button = ttk.Button(btn_row, text=label, command=lambda v=value: choose(v))
-      button.pack(side='left', padx=(8, 0))
-      widgets.append(button)
-
-    dlg.protocol('WM_DELETE_WINDOW', lambda: choose(buttons[-1][1]))
-    dlg.bind('<Return>', lambda _e: choose(buttons[default_index][1]))
-    dlg.bind('<Escape>', lambda _e: choose(buttons[-1][1]))
-
-    dlg.update_idletasks()
-    self.update_idletasks()  # make sure the editor's own geometry is current
-    width = dlg.winfo_reqwidth()
-    height = dlg.winfo_reqheight()
-    px = self.winfo_rootx() + (self.winfo_width() - width) // 2
-    py = self.winfo_rooty() + (self.winfo_height() - height) // 2
-    dlg.geometry(f'{width}x{height}+{px}+{py}')
-    dlg.deiconify()
-    dlg.grab_set()
-    widgets[default_index].focus_set()
-    self.wait_window(dlg)
-    return result['value']
+    Thin wrapper over the shared modal.show_modal (the same implementation the
+    main GUI uses) with the editor as the parent to center on."""
+    return modal.show_modal(self, title, message, buttons, default_index)
 
   def _ask_yes_no(self, title, message):
     """Modal Yes/No question centered over the editor; returns True/False."""
@@ -386,6 +357,9 @@ class LevelEditor(tk.Toplevel):
     if kind == custom_levels.SHAPE_SQUARE:
       canvas.create_rectangle(cx - 14, cy - 14, cx + 14, cy + 14,
                               fill=TILE, outline=GRID_LINE)
+    elif kind == custom_levels.SHAPE_OCTAGON:
+      canvas.create_polygon(LevelEditor._oct_poly(cx, cy, 15),
+                            fill=TILE, outline=GRID_LINE)
     else:
       r = 16
       hw = SQRT3 / 2 * r
@@ -407,6 +381,9 @@ class LevelEditor(tk.Toplevel):
          cx, cy + r, cx - hw, cy + r / 2, cx - hw, cy - r / 2],
         fill=TILE, outline=GRID_LINE)
       self.place_radio.config(text='Hexagon tile')
+    elif self.shape_type == custom_levels.SHAPE_OCTAGON:
+      swatch.create_polygon(self._oct_poly(11, 11, 9), fill=TILE, outline=GRID_LINE)
+      self.place_radio.config(text='Octagon tile')
     else:
       swatch.create_rectangle(3, 3, 19, 19, fill=TILE, outline=GRID_LINE)
       self.place_radio.config(text='Square tile')
@@ -460,11 +437,33 @@ class LevelEditor(tk.Toplevel):
       rz = -rx - ry
     return int(rx), int(rz)
 
+  # -- Octagon geometry -------------------------------------------------------
+
+  @staticmethod
+  def _oct_poly(cx, cy, half, scale=1.0):
+    """Flat list of the 8 octagon vertices around (cx, cy).
+
+    `half` is the octagon half-width in pixels; `scale` insets the tile so placed
+    neighbors show a seam. The corner cut matches templater._masked_octagon_grid.
+    """
+    a = half * scale
+    cut = OCT_CUT * half * scale
+    h = a - cut
+    return [cx + h, cy - a, cx + a, cy - h, cx + a, cy + h, cx + h, cy + a,
+            cx - h, cy + a, cx - a, cy + h, cx - a, cy - h, cx - h, cy - a]
+
+  @staticmethod
+  def _oct_conn_poly(cx, cy, half, scale=1.0):
+    """Flat list of the 4 vertices of a square connector diamond around (cx, cy)."""
+    sc = OCT_CUT * half * scale
+    return [cx, cy - sc, cx + sc, cy, cx, cy + sc, cx - sc, cy]
+
   # -- Grid interaction -------------------------------------------------------
 
   def _cell_at(self, event):
     if self.shape_type == custom_levels.SHAPE_HEXAGON:
       return self._hex_cell_at(event)
+    # Octagons share the square shape's integer (x, y) grid.
     return self._square_cell_at(event)
 
   def _square_cell_at(self, event):
@@ -530,6 +529,8 @@ class LevelEditor(tk.Toplevel):
   def _redraw(self):
     if self.shape_type == custom_levels.SHAPE_HEXAGON:
       self._redraw_hex()
+    elif self.shape_type == custom_levels.SHAPE_OCTAGON:
+      self._redraw_octagon()
     else:
       self._redraw_square()
 
@@ -571,6 +572,35 @@ class LevelEditor(tk.Toplevel):
                                    fill=fill, outline=COLOR_HEX.get(color, BG), width=2)
       else:
         self.canvas.create_polygon(self._hex_poly(cx, cy, 0.92),
+                                   fill=fill, outline=BG, width=1)
+
+  def _redraw_octagon(self):
+    self.canvas.delete('all')
+    half = CELL_PX / 2
+    # Faint octagon outline for every grid cell, like the square grid lines.
+    for y in range(GRID_ROWS):
+      for x in range(GRID_COLS):
+        cx, cy = x * CELL_PX + half, y * CELL_PX + half
+        self.canvas.create_polygon(self._oct_poly(cx, cy, half),
+                                   fill=BG, outline=GRID_LINE, width=1)
+    # Auto-generated square connectors where four octagons meet (the generator
+    # adds these; they are shown so the final shape is clear while drawing).
+    for (x, y) in self.cells:
+      if ((x + 1, y) in self.cells and (x, y + 1) in self.cells
+          and (x + 1, y + 1) in self.cells):
+        cx, cy = (x + 1) * CELL_PX, (y + 1) * CELL_PX
+        self.canvas.create_polygon(self._oct_conn_poly(cx, cy, half, 0.92),
+                                   fill=TILE, outline=BG, width=1)
+    # Placed octagons, inset slightly so the seams show.
+    for (x, y), revealed in self.cells.items():
+      cx, cy = x * CELL_PX + half, y * CELL_PX + half
+      color = self.colors.get((x, y))
+      fill = self._fill_for(revealed, color)
+      if revealed and color:
+        self.canvas.create_polygon(self._oct_poly(cx, cy, half, 0.92),
+                                   fill=fill, outline=COLOR_HEX.get(color, BG), width=2)
+      else:
+        self.canvas.create_polygon(self._oct_poly(cx, cy, half, 0.92),
                                    fill=fill, outline=BG, width=1)
 
   @staticmethod

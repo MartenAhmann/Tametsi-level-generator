@@ -50,11 +50,15 @@ def is_valid_name(name):
 
 # Tile shapes the editor can save. 'square' uses (x, y) grid coordinates with
 # 8-way adjacency; 'hexagon' stores axial hex coordinates in the same (x, y)
-# fields (x = q, y = r) with 6-way adjacency. The templater and renderer branch
-# on this field; anything else is treated as 'square' for backward compatibility.
+# fields (x = q, y = r) with 6-way adjacency; 'octagon' uses (x, y) grid
+# coordinates with 4-way adjacency between octagons, with small square connector
+# tiles auto-generated wherever four octagons meet (so only the octagons are
+# stored). The templater and renderer branch on this field; anything else is
+# treated as 'square' for backward compatibility.
 SHAPE_SQUARE = 'square'
 SHAPE_HEXAGON = 'hexagon'
-SHAPES = (SHAPE_SQUARE, SHAPE_HEXAGON)
+SHAPE_OCTAGON = 'octagon'
+SHAPES = (SHAPE_SQUARE, SHAPE_HEXAGON, SHAPE_OCTAGON)
 
 
 def save_shape(name, cells, tile_size=DEFAULT_TILE_SIZE, shape=SHAPE_SQUARE):
@@ -63,7 +67,9 @@ def save_shape(name, cells, tile_size=DEFAULT_TILE_SIZE, shape=SHAPE_SQUARE):
   `cells` is an iterable of (x, y, revealed[, color]) tuples: grid coordinates, a
   boolean, and an optional Tametsi color NAME (e.g. 'GREEN') or None for an
   unpainted tile. For `shape='hexagon'` the coordinates are axial hex (q, r)
-  stored in the same x/y fields. Coordinates are stored as given; the template
+  stored in the same x/y fields; for `shape='octagon'` they are octagon grid
+  (x, y) coordinates (the square connectors are derived, not stored). Coordinates
+  are stored as given; the template
   normalises them when it builds the board, so the absolute offset does not
   matter. The `color` field is optional, so files written without it stay
   readable by older loaders (the schema version is unchanged).
@@ -83,7 +89,7 @@ def save_shape(name, cells, tile_size=DEFAULT_TILE_SIZE, shape=SHAPE_SQUARE):
       color=(str(color) if color else None)))
   data = dict(
     version=SCHEMA_VERSION,
-    shape=shape,  # 'square' or 'hexagon' (extension point for triangle, ...)
+    shape=shape,  # 'square', 'hexagon' or 'octagon' (extension point for more)
     tile_size=int(tile_size),
     cells=out_cells,
   )

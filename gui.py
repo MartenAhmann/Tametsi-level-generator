@@ -771,19 +771,20 @@ class App:
     self.template_var.set(name)
     self.file_var.set('')
     self.update_hint()
-    self._close_picker()
+    # Keep the picker open so the user can keep browsing/reselecting; they close
+    # it themselves when done.
 
   def select_bonus(self, name, puz_path):
     self.template_var.set('clone')
     self.file_var.set(os.path.abspath(puz_path))
     self.update_hint()
-    self._close_picker()
+    # Keep the picker open (see select_template).
 
   def select_custom(self, name, json_path):
     self.template_var.set('custom')
     self.file_var.set(os.path.abspath(json_path))
     self.update_hint()
-    self._close_picker()
+    # Keep the picker open (see select_template).
 
   def _custom_context_menu(self, event, name):
     """Right-click on a Custom shape: offer Edit (reopen in the editor) or Delete."""

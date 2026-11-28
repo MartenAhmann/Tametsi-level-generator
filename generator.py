@@ -12,6 +12,23 @@ from scorer import score
 from templater import make_template, replace_cells
 
 
+# When set (the GUI sets it), emit machine-readable progress lines as the solves
+# of each stage complete, so a front-end can show "% until the next candidate".
+# Left off for plain command-line runs to keep the terminal output clean.
+_PROGRESS = os.environ.get('TAMETSI_PROGRESS') == '1'
+
+# When set (the GUI sets it), also announce the best candidate of rounds that did
+# not improve on the running best, i.e. trivial (score 0) and unsolvable
+# (score -1) ones. Off for plain command-line runs, which otherwise only report
+# improving, positive-scoring candidates.
+_REPORT_ALL = os.environ.get('TAMETSI_REPORT_ALL') == '1'
+
+
+def _emit_progress(stage, done, total):
+  if _PROGRESS:
+    print(f'@PROGRESS {stage} {done} {total}', flush=True)
+
+
 def score_candidate(board, revealed, constraints, compressed, score_method, verbose=False):
   replace_cells(board, revealed, constraints, compressed)
   puzzle = Puzzle(board, revealed, constraints, verbose=verbose, max_inexact_stages=1)
@@ -305,19 +322,48 @@ def gradient_ascent(template_method, score_method, *template_args, jobs=None, **
   # Spread the independent solves across worker processes (see helpers above).
   jobs = _resolve_jobs(jobs)
   init_args = (template_method, score_method, template_args)
+
+  # parallel_map(func, items, stage) scores every item, optionally reporting how
+  # many solves of this stage have finished (see _emit_progress). When progress
+  # is off it falls back to the plain, slightly faster map with no per-item
+  # bookkeeping, so command-line runs behave exactly as before.
   if jobs > 1:
     pool = multiprocessing.Pool(jobs, initializer=_worker_init, initargs=init_args)
-    parallel_map = pool.map
+    if _PROGRESS:
+      def parallel_map(func, items, stage):
+        items = list(items)
+        total = len(items)
+        results = []
+        # imap_unordered yields results as workers finish them (order does not
+        # matter here: both call sites sort afterwards).
+        for done, result in enumerate(pool.imap_unordered(func, items), 1):
+          results.append(result)
+          _emit_progress(stage, done, total)
+        return results
+    else:
+      def parallel_map(func, items, stage):
+        return pool.map(func, items)
     print(f'Using {jobs} worker processes.')
   else:
     _worker_init(*init_args)  # set up the shared state for in-process use
-    parallel_map = lambda func, items: [func(item) for item in items]
+    if _PROGRESS:
+      def parallel_map(func, items, stage):
+        items = list(items)
+        total = len(items)
+        results = []
+        for done, item in enumerate(items, 1):
+          results.append(func(item))
+          _emit_progress(stage, done, total)
+        return results
+    else:
+      def parallel_map(func, items, stage):
+        return [func(item) for item in items]
 
   while 1:
     round_num += 1
 
     # Trials: each worker produces one solved candidate (random start + explode loop).
-    solved = parallel_map(_trial_one, [probabilities] * trials)
+    solved = parallel_map(_trial_one, [probabilities] * trials, 'trials')
 
     top = sorted(solved, key=lambda x: x[0], reverse=invert_sort)[-best_of:]
 
@@ -336,7 +382,7 @@ def gradient_ascent(template_method, score_method, *template_args, jobs=None, **
               continue
             variant_strings.append(base_candidate[:index] + char + base_candidate[index + 1:])
 
-        variants = parallel_map(_solve_one, variant_strings)
+        variants = parallel_map(_solve_one, variant_strings, 'refine')
         best_variant = sorted(variants, key=lambda x: x[0], reverse=invert_sort)[-1]
         if not comp(best_variant[0], base_variant[0]):
           break
@@ -353,6 +399,13 @@ def gradient_ascent(template_method, score_method, *template_args, jobs=None, **
         probabilities[index][1] = sum([s * (c[index] == '*') for s, c, r in top]) / score_total
 
       # print('new probabilities:', '; '.join('{:.3f},{:.3f}'.format(*p) for p in probabilities))
+
+    elif _REPORT_ALL:
+      # Non-improving round: report its best candidate (score 0 or -1) so a
+      # front-end can show every result. This does not run the refine or the
+      # probability-learning step above, so the search itself is unchanged.
+      round_best = top[-1]
+      print(f'Best of round {round_num}: {round_best[1]} with score {round_best[0]}')
 
     if comp(top[-1][0], best_score):
       best_score = top[-1][0]

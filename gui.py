@@ -76,6 +76,12 @@ BEST_RE = re.compile(r'Best of round (\d+): (\S+) with score (-?[\d.]+)')
 
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)  # no console window on Windows
 
+# Upper bound on how many found levels are kept in the list. With the generator
+# reporting a candidate every round (incl. trivial / unsolvable ones), the list
+# could otherwise grow without limit on fast templates. When the cap is reached,
+# the lowest-scoring entry is dropped, so the best levels always stay.
+MAX_RESULTS = 1000
+
 
 def kill_process_tree(proc):
   """Kill a subprocess AND every process it spawned.
@@ -132,7 +138,9 @@ class GeneratorRunner:
     self.stopped = False
 
   def start(self):
-    env = dict(os.environ, PYTHONIOENCODING='utf-8', PYTHONUNBUFFERED='1')
+    env = dict(os.environ, PYTHONIOENCODING='utf-8', PYTHONUNBUFFERED='1',
+               TAMETSI_PROGRESS='1',    # ask the generator for progress lines
+               TAMETSI_REPORT_ALL='1')  # ...and for score 0 / -1 candidates too
     cmd = [sys.executable, '-u', 'generator.py', self.template, 'seqnum', str(self.size)]
     if self.depth is not None:
       cmd.append(str(self.depth))
@@ -154,10 +162,24 @@ class GeneratorRunner:
       line = raw.decode('utf-8', errors='replace').rstrip()
       if not line:
         continue
+      # Progress markers (@PROGRESS <stage> <done> <total>) drive the percentage
+      # label; they are not shown in the output log.
+      if line.startswith('@PROGRESS '):
+        parts = line.split()
+        try:
+          self.events.put(('progress', parts[1], int(parts[2]), int(parts[3])))
+        except (IndexError, ValueError):
+          pass
+        continue
       self.events.put(('line', line))
       match = BEST_RE.search(line)
       if match:
-        self.events.put(('result', int(match.group(1)), match.group(2), float(match.group(3))))
+        # Stamp the arrival time here, in the reader thread, so the ETA uses
+        # when the line actually came over the pipe rather than when poll()
+        # happens to drain the queue (a burst would otherwise collapse to one
+        # instant and skew the estimate).
+        self.events.put(
+          ('result', int(match.group(1)), match.group(2), float(match.group(3)), time.time()))
     self.proc.wait()
     self.events.put(('done', self.proc.returncode, self.stopped))
 
@@ -279,6 +301,9 @@ class App:
     self.run_info = None  # (template, size or file, depth or None) of the current/last run
     self.results = []  # dicts with round, pattern, score
     self.started_at = 0.0
+    self.last_string_at = 0.0  # when the previous candidate string arrived
+    self.string_intervals = []  # recent gaps between strings, for the ETA average
+    self._tree_dirty = False  # a result changed; the list is redrawn once per poll
     self.limit_seconds = 0
     self.target_score = 0
     self.stop_reason = ''
@@ -294,6 +319,10 @@ class App:
     self.game_dir_var = tk.StringVar(value=config.get('game_dir') or guess_game_dir())
     self.copy_var = tk.BooleanVar(value=config.get('copy', True))
     self.status_var = tk.StringVar(value='Ready.')
+    self.progress_var = tk.StringVar(value='')  # "% until the next candidate"
+    self.eta_var = tk.StringVar(value='')  # time-based estimate of the same thing
+    # When checked, hide score <= 0 candidates (unsolvable / trivial ones).
+    self.only_positive_var = tk.BooleanVar(value=True)
     self.choice_var = tk.StringVar(value='')  # label of the current selection
 
     # Picker state
@@ -368,11 +397,13 @@ class App:
     self.stop_button = ttk.Button(controls, text='Stop', command=self.on_stop, state='disabled')
     self.stop_button.pack(side='left', padx=(8, 0))
     ttk.Label(controls, textvariable=self.status_var).pack(side='left', padx=16)
+    ttk.Label(controls, textvariable=self.progress_var).pack(side='left')
+    ttk.Label(controls, textvariable=self.eta_var).pack(side='left', padx=(12, 0))
 
     results = ttk.LabelFrame(main, text='Levels found (best first)', padding=8)
     results.pack(fill='both', expand=True, pady=(8, 0))
     results.columnconfigure(0, weight=1)
-    results.rowconfigure(0, weight=1)
+    results.rowconfigure(0, weight=1)  # the tree row grows
 
     self.tree = ttk.Treeview(results, columns=('score', 'round', 'pattern'), show='headings', height=7)
     self.tree.heading('score', text='Score')
@@ -386,9 +417,16 @@ class App:
     scroll.grid(row=0, column=1, sticky='ns')
     self.tree.configure(yscrollcommand=scroll.set)
 
+    # Footer: the create button and, to its right, the score filter checkbox.
+    footer = ttk.Frame(results)
+    footer.grid(row=1, column=0, columnspan=2, sticky='w', pady=(8, 0))
     self.write_button = ttk.Button(
-      results, text='Create selected level', command=self.on_write, state='disabled')
-    self.write_button.grid(row=1, column=0, sticky='w', pady=(8, 0))
+      footer, text='Create selected level', command=self.on_write, state='disabled')
+    self.write_button.pack(side='left')
+    ttk.Checkbutton(
+      footer, text='Show only solvable & non-trivial (score > 0)',
+      variable=self.only_positive_var, command=self.refresh_tree
+    ).pack(side='left', padx=(12, 0))
 
     log_frame = ttk.LabelFrame(main, text='Output', padding=8)
     log_frame.pack(fill='both', expand=True, pady=(8, 0))
@@ -460,6 +498,8 @@ class App:
       widget.configure(state=state_run)
     if not running:
       self.update_hint()  # re-disables the size box again when a clone is selected
+      self.progress_var.set('')
+      self.eta_var.set('')
 
   def browse(self):
     folder = filedialog.askdirectory(title='Choose Tametsi folder', initialdir=self.game_dir_var.get() or None)
@@ -816,8 +856,14 @@ class App:
     selected = self.tree.selection()
     self.tree.delete(*self.tree.get_children())
     order = sorted(range(len(self.results)), key=lambda i: -self.results[i]['score'])
+    # iids stay equal to the index in self.results, so hiding rows does not
+    # disturb which result a selection maps to in on_write.
+    visible = []
     for index in order:
       result = self.results[index]
+      if self.only_positive_var.get() and result['score'] <= 0:
+        continue
+      visible.append(index)
       pattern = result['pattern']
       shown = pattern if len(pattern) <= 70 else pattern[:67] + '…'
       score = f"{result['score']:g}"
@@ -825,9 +871,9 @@ class App:
 
     if selected and self.tree.exists(selected[0]):
       self.tree.selection_set(selected[0])
-    elif order:
-      self.tree.selection_set(str(order[0]))
-    self.write_button.configure(state='normal' if self.results else 'disabled')
+    elif visible:
+      self.tree.selection_set(str(visible[0]))
+    self.write_button.configure(state='normal' if visible else 'disabled')
 
   # -- Actions ----------------------------------------------------------------
 
@@ -862,6 +908,8 @@ class App:
     self.run_info = (template, size, depth)
     self.stop_reason = ''
     self.started_at = time.time()
+    self.last_string_at = self.started_at
+    self.string_intervals = []
 
     self.runner = GeneratorRunner(template, size, self.events, depth)
     try:
@@ -890,6 +938,17 @@ class App:
       return
 
     result = self.results[int(selection[0])]
+
+    # Warn before creating a level the solver could not beat with logic alone.
+    # The user may still accept and create it.
+    if result['score'] <= 0:
+      if result['score'] < 0:
+        detail = 'This level is not solvable.'
+      else:
+        detail = 'This level is trivial — it can be solved without any logical deduction.'
+      if not self._ask_yes_no('Create this level?', f'{detail}\n\nCreate it anyway?'):
+        return
+
     template, size, depth = self.run_info
     copy = self.copy_var.get()
     game_dir = self.game_dir_var.get().strip()
@@ -929,12 +988,26 @@ class App:
     except queue.Empty:
       pass
 
+    # Redraw the list at most once per tick, after the whole event burst is in.
+    if self._tree_dirty:
+      self._tree_dirty = False
+      self.refresh_tree()
+
     running = self.runner is not None and self.runner.running()
     if running:
       elapsed = time.time() - self.started_at
       best = max((r['score'] for r in self.results), default=None)
       best_text = f', best score: {best:g}' if best is not None else ''
       self.status_var.set(f'Running… {int(elapsed // 60):02d}:{int(elapsed % 60):02d}{best_text}')
+
+      # Time-based estimate: how far the current interval has run compared with
+      # the average gap between the last few strings. Capped at 99% so it never
+      # claims to be done while we are still waiting.
+      if self.string_intervals:
+        average = sum(self.string_intervals) / len(self.string_intervals)
+        since = time.time() - self.last_string_at
+        percent = min(99, int(since / average * 100)) if average > 0 else 0
+        self.eta_var.set(f'Estimate: {percent}%')
 
       if self.limit_seconds and elapsed >= self.limit_seconds and not self.runner.stopped:
         self.stop_reason = 'Time limit reached.'
@@ -974,16 +1047,37 @@ class App:
     if kind == 'line':
       self.log_line(event[1])
 
+    elif kind == 'progress':
+      _, stage, done, total = event
+      percent = int(done * 100 / total) if total else 0
+      label = {'trials': 'Trials', 'refine': 'Refining'}.get(stage, stage)
+      self.progress_var.set(f'{label}: {percent}%')
+
     elif kind == 'result':
-      _, round_num, pattern, score = event
+      _, round_num, pattern, score, produced_at = event
 
-      # Only show levels with a positive score (unsolvable ones are scored -1, trivial ones 0)
-      if score <= 0:
-        return
+      # Every candidate string marks the end of one "search interval"; keep the
+      # recent gaps so poll() can turn the elapsed time into an estimated %.
+      # produced_at is stamped in the reader thread (see _read), not now.
+      interval = produced_at - self.last_string_at
+      self.last_string_at = produced_at
+      if interval > 0:
+        self.string_intervals.append(interval)
+        if len(self.string_intervals) > 10:
+          self.string_intervals.pop(0)
 
+      # Show every candidate string the generator reports, including trivial
+      # ones (score 0) and unsolvable ones (score -1).
       if not any(r['pattern'] == pattern for r in self.results):
         self.results.append(dict(round=round_num, pattern=pattern, score=score))
-        self.refresh_tree()
+        if len(self.results) > MAX_RESULTS:
+          # Drop the lowest-scoring entry so the list stays bounded (and the
+          # best levels are kept) on long runs that report many candidates.
+          worst = min(range(len(self.results)), key=lambda i: self.results[i]['score'])
+          self.results.pop(worst)
+        # Redraw is batched to once per poll tick (see poll), so a burst of
+        # candidates does not trigger one full tree rebuild each.
+        self._tree_dirty = True
       if self.target_score and score >= self.target_score and self.runner and not self.runner.stopped:
         self.stop_reason = f'Target score {self.target_score} reached.'
         self.runner.stop()

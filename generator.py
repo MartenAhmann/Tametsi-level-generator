@@ -29,9 +29,53 @@ def _emit_progress(stage, done, total):
     print(f'@PROGRESS {stage} {done} {total}', flush=True)
 
 
-def score_candidate(board, revealed, constraints, compressed, score_method, verbose=False):
+# Optional tuning of the refine (hill-climbing) phase. All default to "off", in
+# which case the refine behaves exactly as before (exhaustive steepest ascent).
+# They exist because that phase dominates the run time on larger boards.
+#   TAMETSI_MAX_REFINE    - cap on improving refine steps per candidate
+#                           (0 / unset = unlimited). Bounds the worst case and
+#                           moves on to the next candidate sooner.
+#   TAMETSI_REFINE_EPS    - minimum relative score gain to keep climbing, e.g.
+#                           0.03 = stop once the best neighbour improves the
+#                           base by < 3% (0 / unset = disabled).
+#   TAMETSI_SOLVE_TIMEOUT - seconds to allow a single solve before giving up and
+#                           treating the candidate as unsolved (0 / unset = none).
+#                           Pathologically slow solves are unsolvable layouts, so
+#                           this mainly drops score -1 candidates that would
+#                           otherwise stall a whole batch at ~99%.
+# The GUI sets these for its generator subprocess from its Plateau / Solve
+# timeout / Cap controls, so they normally do not need to be set by hand.
+def _env_int(name, default=0):
+  value = os.environ.get(name)
+  try:
+    return int(value)
+  except (TypeError, ValueError):
+    return default
+
+
+def _env_float(name, default=0.0):
+  value = os.environ.get(name)
+  try:
+    return float(value)
+  except (TypeError, ValueError):
+    return default
+
+
+def _report_timeouts(results, time_limit):
+  """Print one line per solve that a worker abandoned at its time limit.
+
+  This runs in the MAIN process (the results carry a 'timed_out' count back from
+  the workers), because worker-side prints are unreliable under the GUI, whose
+  subprocess has no console and so can leave the workers' stdout broken. The main
+  process's stdout always reaches the terminal and the GUI's output log.
+  """
+  for _ in range(sum(r[2].get('timed_out', 0) for r in results)):
+    print(f'Worker solve timed out after {time_limit:g}s; candidate skipped.', flush=True)
+
+
+def score_candidate(board, revealed, constraints, compressed, score_method, verbose=False, time_limit=0):
   replace_cells(board, revealed, constraints, compressed)
-  puzzle = Puzzle(board, revealed, constraints, verbose=verbose, max_inexact_stages=1)
+  puzzle = Puzzle(board, revealed, constraints, verbose=verbose, max_inexact_stages=1, time_limit=time_limit)
   result = puzzle.solve()
   return score(result, score_method), result
 
@@ -154,6 +198,7 @@ def _worker_init(template_method, score_method, template_args):
     score_method=score_method,
     id_map={cell_id: index for index, cell_id in enumerate(unrevealed_ids)},
     num_unrevealed=data['num'] - len(revealed),
+    time_limit=_env_float('TAMETSI_SOLVE_TIMEOUT', 0.0),
   )
   random.seed()  # give every process its own random stream
 
@@ -161,8 +206,9 @@ def _worker_init(template_method, score_method, template_args):
 def _solve_one(candidate):
   """Score a single candidate. Used for the hill-climbing stage."""
   scored, result = score_candidate(
-    _WORKER['board'], _WORKER['revealed'], _WORKER['constraints'], candidate, _WORKER['score_method'])
-  return [scored, candidate, {'summary': result['summary']}]
+    _WORKER['board'], _WORKER['revealed'], _WORKER['constraints'], candidate, _WORKER['score_method'],
+    time_limit=_WORKER['time_limit'])
+  return [scored, candidate, {'summary': result['summary'], 'timed_out': int(bool(result.get('timed_out')))}]
 
 
 def _trial_one(probabilities):
@@ -178,14 +224,18 @@ def _trial_one(probabilities):
   num_unrevealed = _WORKER['num_unrevealed']
   sanity_check = _WORKER['sanity_check']
   score_method = _WORKER['score_method']
+  time_limit = _WORKER['time_limit']
 
   candidate = random_compressed(num_unrevealed, probabilities)
   attempts = 10
   scored, result = 0, None
+  timeouts = 0
 
   while attempts:
     attempts -= 1
-    scored, result = score_candidate(board, revealed, constraints, candidate, score_method)
+    scored, result = score_candidate(board, revealed, constraints, candidate, score_method, time_limit=time_limit)
+    if result and result.get('timed_out'):
+      timeouts += 1
     if scored > 0:
       break
 
@@ -220,7 +270,7 @@ def _trial_one(probabilities):
     if sanity_check and not sanity_check(candidate):
       continue
 
-  return [scored, candidate, {'summary': result['summary'] if result else []}]
+  return [scored, candidate, {'summary': result['summary'] if result else [], 'timed_out': timeouts}]
 
 
 def _physical_cpu_count():
@@ -306,6 +356,12 @@ def gradient_ascent(template_method, score_method, *template_args, jobs=None, **
   trials = 50
   best_of = 10
 
+  # Refine-phase tuning (see the module-level comment on the env vars). 0 / unset
+  # keeps the original exhaustive climb.
+  max_refine_steps = _env_int('TAMETSI_MAX_REFINE', 0)
+  refine_eps = _env_float('TAMETSI_REFINE_EPS', 0.0)
+  solve_timeout = _env_float('TAMETSI_SOLVE_TIMEOUT', 0.0)
+
   invert_sort = False  # True if lower scores are better
   if not invert_sort:
     limit = 0
@@ -359,17 +415,29 @@ def gradient_ascent(template_method, score_method, *template_args, jobs=None, **
       def parallel_map(func, items, stage):
         return [func(item) for item in items]
 
+  def is_improvement(new_score, old_score):
+    """True if new_score beats old_score by enough to keep climbing."""
+    if not comp(new_score, old_score):
+      return False
+    # Plateau abort: ignore tiny relative gains (scores are higher-is-better here).
+    if refine_eps and not invert_sort and old_score > 0:
+      if (new_score - old_score) / old_score < refine_eps:
+        return False
+    return True
+
   while 1:
     round_num += 1
 
     # Trials: each worker produces one solved candidate (random start + explode loop).
     solved = parallel_map(_trial_one, [probabilities] * trials, 'trials')
+    _report_timeouts(solved, solve_timeout)
 
     top = sorted(solved, key=lambda x: x[0], reverse=invert_sort)[-best_of:]
 
     if comp(top[-1][0], 0.8 * best_score):
       # iteration stage - 1-char changes
       base_variant = top[-1]
+      refine_steps = 0
 
       while 1:
         base_candidate = base_variant[1]
@@ -383,10 +451,15 @@ def gradient_ascent(template_method, score_method, *template_args, jobs=None, **
             variant_strings.append(base_candidate[:index] + char + base_candidate[index + 1:])
 
         variants = parallel_map(_solve_one, variant_strings, 'refine')
+        _report_timeouts(variants, solve_timeout)
         best_variant = sorted(variants, key=lambda x: x[0], reverse=invert_sort)[-1]
-        if not comp(best_variant[0], base_variant[0]):
+        if not is_improvement(best_variant[0], base_variant[0]):
           break
         base_variant = best_variant
+
+        refine_steps += 1
+        if max_refine_steps and refine_steps >= max_refine_steps:
+          break
 
       output = f'Best of round {round_num}: {base_variant[1]} with score {base_variant[0]}'
       if comp(base_variant[0], limit):

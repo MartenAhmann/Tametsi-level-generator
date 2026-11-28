@@ -129,11 +129,15 @@ def kill_process_tree(proc):
 class GeneratorRunner:
   """Starts generator.py as a subprocess and reports its output through a queue."""
 
-  def __init__(self, template, size, events, depth=None):
+  def __init__(self, template, size, events, depth=None, max_refine=None, refine_eps=None,
+               solve_timeout=None):
     self.template = template
     self.size = size  # grid size, or the template file path for 'clone'
     self.depth = depth  # extra arg for templates that need one (e.g. l_shape_grid)
     self.events = events
+    self.max_refine = max_refine  # TAMETSI_MAX_REFINE for the subprocess (refine step cap)
+    self.refine_eps = refine_eps  # TAMETSI_REFINE_EPS for the subprocess (plateau abort)
+    self.solve_timeout = solve_timeout  # TAMETSI_SOLVE_TIMEOUT (per-solve failsafe)
     self.proc = None
     self.stopped = False
 
@@ -141,6 +145,12 @@ class GeneratorRunner:
     env = dict(os.environ, PYTHONIOENCODING='utf-8', PYTHONUNBUFFERED='1',
                TAMETSI_PROGRESS='1',    # ask the generator for progress lines
                TAMETSI_REPORT_ALL='1')  # ...and for score 0 / -1 candidates too
+    if self.max_refine:
+      env['TAMETSI_MAX_REFINE'] = str(self.max_refine)
+    if self.refine_eps:
+      env['TAMETSI_REFINE_EPS'] = str(self.refine_eps)
+    if self.solve_timeout:
+      env['TAMETSI_SOLVE_TIMEOUT'] = str(self.solve_timeout)
     cmd = [sys.executable, '-u', 'generator.py', self.template, 'seqnum', str(self.size)]
     if self.depth is not None:
       cmd.append(str(self.depth))
@@ -316,6 +326,9 @@ class App:
     self.file_var = tk.StringVar(value=config.get('clone_file', ''))
     self.minutes_var = tk.IntVar(value=config.get('minutes', 0))
     self.target_var = tk.IntVar(value=config.get('target', 0))
+    self.plateau_var = tk.DoubleVar(value=config.get('plateau', 0.0))  # -> TAMETSI_REFINE_EPS
+    self.cap_var = tk.IntVar(value=config.get('cap', 3))               # -> TAMETSI_MAX_REFINE
+    self.solve_timeout_var = tk.DoubleVar(value=config.get('solve_timeout', 5.0))  # -> TAMETSI_SOLVE_TIMEOUT
     self.game_dir_var = tk.StringVar(value=config.get('game_dir') or guess_game_dir())
     self.copy_var = tk.BooleanVar(value=config.get('copy', True))
     self.status_var = tk.StringVar(value='Ready.')
@@ -375,9 +388,39 @@ class App:
     ttk.Label(settings, text='Stops automatically once this score is reached (0 = off).').grid(
       row=3, column=2, columnspan=2, sticky='w', **pad)
 
+    # Plateau: stop refining a candidate once a step's relative score gain drops
+    # below this (0 = off). Maps to the generator's TAMETSI_REFINE_EPS.
+    ttk.Label(settings, text='Plateau:').grid(row=4, column=0, sticky='w', **pad)
+    self.plateau_spin = ttk.Spinbox(
+      settings, from_=0.0, to=1.0, increment=0.01, textvariable=self.plateau_var, width=6)
+    self.plateau_spin.grid(row=4, column=1, sticky='w', **pad)
+    ttk.Label(settings, text='Stop refining when a step gains less than this fraction (0 = off).').grid(
+      row=4, column=2, columnspan=2, sticky='w', **pad)
+
+    # Solve timeout: give up on a single solve after this many seconds (0 = off).
+    # Maps to the generator's TAMETSI_SOLVE_TIMEOUT. Pathologically slow solves
+    # are unsolvable layouts, so timing them out only drops score -1 candidates
+    # that would otherwise stall a whole batch at ~99%.
+    ttk.Label(settings, text='Solve timeout (s):').grid(row=5, column=0, sticky='w', **pad)
+    self.timeout_spin = ttk.Spinbox(
+      settings, from_=0.0, to=120.0, increment=0.5, textvariable=self.solve_timeout_var, width=6)
+    self.timeout_spin.grid(row=5, column=1, sticky='w', **pad)
+    ttk.Label(settings, text='Give up on a single solve after this many seconds (0 = off).').grid(
+      row=5, column=2, columnspan=2, sticky='w', **pad)
+
+    # Cap: max refine steps per candidate (TAMETSI_MAX_REFINE). Three stops,
+    # 2 = fastest / lower score … 4 = slowest / higher score; 3 is the default.
+    ttk.Label(settings, text='Cap:').grid(row=6, column=0, sticky='w', **pad)
+    self.cap_scale = tk.Scale(
+      settings, from_=2, to=4, resolution=1, orient='horizontal',
+      variable=self.cap_var, tickinterval=1, showvalue=False, length=120)
+    self.cap_scale.grid(row=6, column=1, sticky='w', **pad)
+    ttk.Label(settings, text='Max refine steps per candidate: lower = faster, higher = better score.').grid(
+      row=6, column=2, columnspan=2, sticky='w', **pad)
+
     # Preview of the current selection (template shape or clone level).
     self.preview = ttk.Label(settings)
-    self.preview.grid(row=0, column=4, rowspan=4, padx=8, pady=4, sticky='n')
+    self.preview.grid(row=0, column=4, rowspan=7, padx=8, pady=4, sticky='n')
 
     game = ttk.LabelFrame(main, text='Tametsi', padding=8)
     game.pack(fill='x', pady=(8, 0))
@@ -494,7 +537,8 @@ class App:
     self.start_button.configure(state=state_run)
     self.stop_button.configure(state='normal' if running else 'disabled')
     self.choose_button.configure(state=state_run)
-    for widget in (self.size_spin, self.depth_spin, self.minutes_spin, self.target_spin):
+    for widget in (self.size_spin, self.depth_spin, self.minutes_spin, self.target_spin,
+                   self.plateau_spin, self.timeout_spin, self.cap_scale):
       widget.configure(state=state_run)
     if not running:
       self.update_hint()  # re-disables the size box again when a clone is selected
@@ -841,6 +885,9 @@ class App:
       clone_file=self.file_var.get(),
       minutes=self._int(self.minutes_var, 0),
       target=self._int(self.target_var, 0),
+      plateau=self._float(self.plateau_var, 0.0),
+      solve_timeout=self._float(self.solve_timeout_var, 5.0),
+      cap=self._int(self.cap_var, 3),
       game_dir=self.game_dir_var.get(),
       copy=self.copy_var.get(),
     ))
@@ -849,6 +896,13 @@ class App:
   def _int(var, default):
     try:
       return int(var.get())
+    except (tk.TclError, ValueError):
+      return default
+
+  @staticmethod
+  def _float(var, default):
+    try:
+      return float(var.get())
     except (tk.TclError, ValueError):
       return default
 
@@ -911,7 +965,10 @@ class App:
     self.last_string_at = self.started_at
     self.string_intervals = []
 
-    self.runner = GeneratorRunner(template, size, self.events, depth)
+    self.runner = GeneratorRunner(
+      template, size, self.events, depth,
+      max_refine=self._int(self.cap_var, 3), refine_eps=self._float(self.plateau_var, 0.0),
+      solve_timeout=self._float(self.solve_timeout_var, 5.0))
     try:
       self.runner.start()
     except OSError as error:

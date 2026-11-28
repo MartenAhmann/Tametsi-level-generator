@@ -174,7 +174,12 @@ class GeneratorRunner:
       self.events.put(('line', line))
       match = BEST_RE.search(line)
       if match:
-        self.events.put(('result', int(match.group(1)), match.group(2), float(match.group(3))))
+        # Stamp the arrival time here, in the reader thread, so the ETA uses
+        # when the line actually came over the pipe rather than when poll()
+        # happens to drain the queue (a burst would otherwise collapse to one
+        # instant and skew the estimate).
+        self.events.put(
+          ('result', int(match.group(1)), match.group(2), float(match.group(3)), time.time()))
     self.proc.wait()
     self.events.put(('done', self.proc.returncode, self.stopped))
 
@@ -1049,13 +1054,13 @@ class App:
       self.progress_var.set(f'{label}: {percent}%')
 
     elif kind == 'result':
-      _, round_num, pattern, score = event
+      _, round_num, pattern, score, produced_at = event
 
       # Every candidate string marks the end of one "search interval"; keep the
       # recent gaps so poll() can turn the elapsed time into an estimated %.
-      now = time.time()
-      interval = now - self.last_string_at
-      self.last_string_at = now
+      # produced_at is stamped in the reader thread (see _read), not now.
+      interval = produced_at - self.last_string_at
+      self.last_string_at = produced_at
       if interval > 0:
         self.string_intervals.append(interval)
         if len(self.string_intervals) > 10:

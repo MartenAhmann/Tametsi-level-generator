@@ -226,3 +226,32 @@ Der Editor kann jetzt auch **hexagonale** Level bauen (neben Quadraten):
 **Verifiziert:** Hex-Shape → `make`/`render` (löst + bewertet, 6er-Nachbarschaft,
 12-Punkt-Hex-Polygone) → Vorschau-PNG korrekt; Editor-Smoke-Test (Bauen, Wechseln,
 Platzieren, Speichern, Wieder-Laden, Zurückwechseln).
+
+## 15. Status: Oktagon-Kacheln ergänzt
+
+Der Editor kann jetzt auch **oktagonale** Level bauen (neben Quadrat und Sechseck):
+- **`custom_levels.py`** – `shape` kennt zusätzlich `'octagon'` (`SHAPE_OCTAGON`,
+  in `SHAPES`). Oktagone liegen als ganzzahlige `(x, y)` in den `x`/`y`-Feldern;
+  das JSON-Schema bleibt unverändert. **Nur die Oktagone werden gespeichert** –
+  die kleinen quadratischen Verbindungskacheln in den Diagonal-Lücken werden
+  automatisch erzeugt (wie im `octagons`-Template).
+- **`templater.py`** – `custom()` verzweigt auf `'octagon'`. Neuer Helfer
+  `_masked_octagon_grid`: 4er-Nachbarschaft zwischen Oktagonen, ein Diamant-
+  Connector überall dort, wo **vier** Oktagone zusammentreffen (jeder Connector
+  grenzt an seine vier Oktagone), Oktagon-/Diamant-Polygone pro Zelle (`points_of`)
+  und überlappungsfreie Zeilen-/Spalten-Linienhinweise über die Oktagone –
+  dieselbe Geometrie wie das `octagons`-Template, nur über die handgezeichnete
+  Zellmenge. `custom()` führt sowohl `points` (ein Shape) als auch `points_of`
+  (pro Zelle) durch; `_simple_render` nimmt das jeweils gesetzte.
+- **`render.py`** – `custom_shape_data` zeichnet für `'octagon'` die Oktagone plus
+  die automatisch erzeugten Connector-Diamanten (Vorschau/Thumbnails, solver-frei).
+- **`editor.py`** – dritter Tile-Shape-Thumbnail „Octagon" unten links neben
+  Quadrat/Sechseck. Oktagone liegen auf demselben ganzzahligen `(x, y)`-Gitter wie
+  Quadrate (gleiche Klick-/Lade-Logik); gezeichnet werden Oktagon-Polygone plus
+  die Connector-Diamanten in Lücken mit vier Oktagonen. „Square tile" wird im
+  Oktagon-Modus zu „Octagon tile". Formwechsel leert die Zeichnung.
+
+**Verifiziert:** Oktagon-Shape → `make`/`render` (`check_template` sauber: 13 Zellen
+für 3×3 Oktagone + 4 Connector, symmetrische Nachbarschaft, 12/12 gelöst) →
+`writer.write_level` → `latest.puz` wird geparst und gerendert; Vorschau-PNG zeigt
+Oktagone mit automatischen Connectors korrekt.

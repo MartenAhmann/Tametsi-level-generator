@@ -711,6 +711,87 @@ def _masked_hex_grid(keep_set, tile_size=10):
   return id_of, board, coords, points, constraints, columns
 
 
+def _masked_octagon_grid(keep_set, tile_size=10):
+  """Masked truncated-square (octagon + connector) grid for the custom editor.
+
+  `keep_set` is a set of integer (x, y) octagon cell coordinates. A small square
+  connector tile is auto-generated in each diagonal gap whose four surrounding
+  octagons - (i, j), (i+1, j), (i, j+1), (i+1, j+1) - are all present, so only
+  the octagons need to be stored. Ids are assigned octagons first (row-major),
+  then connectors (row-major). Returns (id_of, board, coords, points_of,
+  constraints, columns): 4-way adjacency between neighbouring octagons, each
+  connector adjacent to its four octagons, per-cell octagon / diamond tile
+  shapes, and optional non-overlapping octagon row/column line hints. The caller
+  adds its own color groups and the board total. Mirrors the `octagons`
+  template's geometry over an arbitrary hand-drawn set of octagon cells.
+
+  `id_of` keys octagons by their (x, y) tuple and connectors by ('sq', x, y), so
+  a caller looking up a stored (x, y) cell only ever hits an octagon.
+  """
+  a = tile_size / 2.0        # octagon half-width
+  cut = 0.59 * a             # corner cut (same proportion as the octagons template)
+  h = a - cut                # half-length of each flat edge
+  D = float(tile_size)       # octagon center spacing (a seam apart)
+  shrink = 0.97
+  sa, sh, sc = a * shrink, h * shrink, cut * shrink
+  oct_points = '{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}'.format(
+    sh, -sa, sa, -sh, sa, sh, sh, sa, -sh, sa, -sa, sh, -sa, -sh, -sh, -sa)
+  sq_points = '{},{},{},{},{},{},{},{}'.format(0, -sc, sc, 0, 0, sc, -sc, 0)
+
+  octs = sorted(keep_set, key=lambda xy: (xy[1], xy[0]))  # row-major -> ids 0..k-1
+  id_of = {xy: i for i, xy in enumerate(octs)}
+
+  # A connector exists only where all four surrounding octagons are present.
+  connectors = sorted(
+    ((x, y) for (x, y) in octs
+     if (x + 1, y) in id_of and (x, y + 1) in id_of and (x + 1, y + 1) in id_of),
+    key=lambda xy: (xy[1], xy[0]))
+  for (x, y) in connectors:
+    id_of[('sq', x, y)] = len(id_of)
+
+  board = [None] * len(id_of)
+  coords = {}
+  points_of = {}
+
+  for (x, y) in octs:
+    cid = id_of[(x, y)]
+    neighbors = []
+    for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+      nb = id_of.get((x + dx, y + dy))
+      if nb is not None:  # id 0 is a real cell - don't drop it (0 is falsy)
+        neighbors.append(nb)
+    # Connectors in the four diagonal gaps around this octagon.
+    for (gx, gy) in ((x - 1, y - 1), (x, y - 1), (x - 1, y), (x, y)):
+      nb = id_of.get(('sq', gx, gy))
+      if nb is not None:
+        neighbors.append(nb)
+    board[cid] = [cid, '', neighbors]
+    coords[cid] = (x * D, y * D)
+    points_of[cid] = oct_points
+
+  for (x, y) in connectors:
+    cid = id_of[('sq', x, y)]
+    board[cid] = [cid, '', [id_of[(x, y)], id_of[(x + 1, y)],
+                            id_of[(x, y + 1)], id_of[(x + 1, y + 1)]]]
+    coords[cid] = (x * D + a, y * D + a)
+    points_of[cid] = sq_points
+
+  # Octagon row/column line hints, de-duplicated like the other masked grids.
+  constraints, columns, place = _line_hint_collector()
+  xs = [x for x, _y in octs]
+  ys = [y for _x, y in octs]
+  for y in range(min(ys), max(ys) + 1):
+    row = [x for x in range(min(xs), max(xs) + 1) if (x, y) in id_of]
+    if row:
+      place([id_of[(x, y)] for x in row], ((min(row) - 1) * D, y * D))
+  for x in range(min(xs), max(xs) + 1):
+    col = [y for y in range(min(ys), max(ys) + 1) if (x, y) in id_of]
+    if col:
+      place([id_of[(x, y)] for y in col], (x * D, (min(col) - 1) * D))
+
+  return id_of, board, coords, points_of, constraints, columns
+
+
 def octagons(size):
   """A size x size grid of octagons with small square 'connector' tiles filling
   the diagonal gaps - the truncated-square (4.8.8) tiling that is Tametsi's
@@ -1094,9 +1175,10 @@ def custom(compressed, filename):
   the render fields. Only the SHAPE (plus which cells start revealed) is stored;
   the generator alone places the mines.
 
-  v1 handles the square grid. The stored `shape` field is the extension point for
-  future tile shapes - add another geometry branch here and the rest of the
-  pipeline (generator, writer, picker) is unchanged.
+  The stored `shape` field selects the geometry - 'square', 'hexagon' or
+  'octagon' - and is the extension point for future tile shapes: add another
+  geometry branch here and the rest of the pipeline (generator, writer, picker)
+  is unchanged.
   """
   shape = custom_levels.load_shape(filename)
   tile_size = shape['tile_size']
@@ -1107,6 +1189,10 @@ def custom(compressed, filename):
     raise ValueError(f'custom shape has no cells: {filename}')
   revealed_coords = {(c['x'], c['y']) for c in shape['cells'] if c['revealed']}
 
+  # Most branches have a single tile shape (`points`); octagons use a per-cell
+  # shape (`points_of`) because the auto-generated connectors differ from the
+  # octagons. Whichever is unused stays None and _simple_render picks the other.
+  points = points_of = None
   if kind == 'hexagon':
     # Hexagonal grid: coordinates are axial (q, r); 6-way adjacency and pointy-top
     # hex tiles. No origin shift is needed - the pixel mapping handles any (q, r).
@@ -1115,6 +1201,16 @@ def custom(compressed, filename):
       keep_set, tile_size)
     # Painted/revealed cells are addressed by their raw (q, r) in this branch.
     norm = lambda cell: (cell['x'], cell['y'])
+  elif kind == 'octagon':
+    # Octagonal grid: integer (x, y) octagon cells with 4-way adjacency; the
+    # square connectors are derived (one wherever four octagons meet). Normalise
+    # to the origin, then reuse the masked-octagon-grid builder.
+    min_x = min(x for x, _ in cells)
+    min_y = min(y for _, y in cells)
+    keep_set = {(x - min_x, y - min_y) for x, y in cells}
+    id_of, board, coords, points_of, constraints, columns = _masked_octagon_grid(
+      keep_set, tile_size)
+    norm = lambda cell: (cell['x'] - min_x, cell['y'] - min_y)
   else:
     # Square grid: normalise to the origin, then reuse the masked-square-grid
     # builder (8-way adjacency, square tiles, optional row/column line hints)
@@ -1165,6 +1261,7 @@ def custom(compressed, filename):
       sanity_check=sanity_check,
       coords=coords,
       points=points,
+      points_of=points_of,
       columns=columns,
       colors=colors,
     )
@@ -1174,7 +1271,8 @@ def custom(compressed, filename):
   name = os.path.splitext(os.path.basename(filename))[0]
   return _simple_render(
     dict(num=num, board=board, revealed=revealed, constraints=constraints,
-         coords=coords, points=points, columns=columns, colors=colors),
+         coords=coords, points=points, points_of=points_of, columns=columns,
+         colors=colors),
     compressed, 'Custom {size} with score {score}', name, 'CUS')
 
 

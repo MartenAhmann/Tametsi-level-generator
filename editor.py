@@ -576,10 +576,13 @@ class LevelEditor(tk.Toplevel):
       self.conn_revealed.add(key)
     elif tool == TOOL_PLACE:
       # Reset to a plain connector, like Place resets an octagon, but keep it.
+      if key not in self.conn_revealed and key not in self.conn_colors:
+        return  # already plain; nothing changed, so skip the redraw
       self.conn_revealed.discard(key)
       self.conn_colors.pop(key, None)
     elif tool == TOOL_NOCOLOR:
-      self.conn_colors.pop(key, None)
+      if self.conn_colors.pop(key, None) is None:
+        return  # no paint to strip; nothing changed, so skip the redraw
     elif tool.startswith(COLOR_TOOL_PREFIX):
       self.conn_colors[key] = tool[len(COLOR_TOOL_PREFIX):]
     else:

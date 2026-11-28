@@ -111,6 +111,11 @@ class LevelEditor(tk.Toplevel):
     self._redraw()
     self._update_status()
 
+    # Snapshot of the drawing as it stands now (empty, or the loaded shape).
+    # has_unsaved_changes() compares against this to tell whether closing the
+    # window would throw away work the user has not saved.
+    self._baseline = self._snapshot()
+
     self.transient(master)
     self.minsize(GRID_COLS * CELL_PX // 2, 400)
     self._center_over_parent(center_over if center_over is not None else master)
@@ -323,6 +328,32 @@ class LevelEditor(tk.Toplevel):
   def _show_message(self, title, message):
     """Modal information/error dialog centered over the editor."""
     self._modal(title, message, [('OK', None)])
+
+  # -- Unsaved-changes tracking -----------------------------------------------
+
+  def _snapshot(self):
+    """An order-independent view of the current drawing (tile shape, placed
+    cells and their revealed flags, painted colors). Two snapshots compare equal
+    exactly when the drawing is the same, so it is the basis of the dirty check."""
+    return (self.shape_type,
+            frozenset(self.cells.items()),
+            frozenset(self.colors.items()))
+
+  def has_unsaved_changes(self):
+    """True when the drawing differs from the baseline captured at open time
+    (empty, or the loaded shape), i.e. closing now would discard work. A save
+    closes the window, so there is nothing to compare against afterwards."""
+    return self._snapshot() != getattr(self, '_baseline', None)
+
+  def confirm_discard(self):
+    """Return True if it is OK to close or replace this editor now: True when
+    there is nothing unsaved, otherwise the result of a Yes/No discard prompt
+    (centered over this editor)."""
+    if not self.has_unsaved_changes():
+      return True
+    return self._ask_yes_no(
+      'Discard changes',
+      'This level has unsaved changes. Discard them?')
 
   # -- Tile-shape switching ---------------------------------------------------
 

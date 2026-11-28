@@ -746,14 +746,25 @@ class App:
     editor is still owned by the main window (not the picker), because the save
     flow closes the picker while the editor is finishing.
 
-    Only one editor instance is allowed at a time: if one is already open (e.g.
-    the user clicks Edit again, or opens a second shape), bring that window to the
-    front instead of opening another."""
+    Only one editor instance is allowed at a time. If one is already open for the
+    same shape (the user clicks Edit again on the shape being edited, or reopens
+    the same new/unsaved editor), bring that window to the front instead of
+    opening another. If it is open for a different shape, close it and open a
+    fresh editor on the requested one, first asking to confirm if that editor
+    has unsaved changes."""
     if self._editor is not None and self._editor.winfo_exists():
+      # Bring the existing editor forward first, whether we keep it (same shape)
+      # or are about to confirm replacing it (different shape).
       self._editor.deiconify()
       self._editor.lift()
       self._editor.focus_force()
-      return
+      if self._editor.edit_name == edit_name:
+        return
+      # A different shape was requested: replace the open editor with a new one,
+      # but keep it if it has unsaved work the user does not want to discard.
+      if not self._editor.confirm_discard():
+        return
+      self._editor.destroy()
     try:
       import editor
     except Exception as error:  # noqa: BLE001 - surface an import problem in the window

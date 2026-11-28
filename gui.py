@@ -76,6 +76,12 @@ BEST_RE = re.compile(r'Best of round (\d+): (\S+) with score (-?[\d.]+)')
 
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)  # no console window on Windows
 
+# Upper bound on how many found levels are kept in the list. With the generator
+# reporting a candidate every round (incl. trivial / unsolvable ones), the list
+# could otherwise grow without limit on fast templates. When the cap is reached,
+# the lowest-scoring entry is dropped, so the best levels always stay.
+MAX_RESULTS = 1000
+
 
 def kill_process_tree(proc):
   """Kill a subprocess AND every process it spawned.
@@ -292,6 +298,7 @@ class App:
     self.started_at = 0.0
     self.last_string_at = 0.0  # when the previous candidate string arrived
     self.string_intervals = []  # recent gaps between strings, for the ETA average
+    self._tree_dirty = False  # a result changed; the list is redrawn once per poll
     self.limit_seconds = 0
     self.target_score = 0
     self.stop_reason = ''
@@ -976,6 +983,11 @@ class App:
     except queue.Empty:
       pass
 
+    # Redraw the list at most once per tick, after the whole event burst is in.
+    if self._tree_dirty:
+      self._tree_dirty = False
+      self.refresh_tree()
+
     running = self.runner is not None and self.runner.running()
     if running:
       elapsed = time.time() - self.started_at
@@ -1053,7 +1065,14 @@ class App:
       # ones (score 0) and unsolvable ones (score -1).
       if not any(r['pattern'] == pattern for r in self.results):
         self.results.append(dict(round=round_num, pattern=pattern, score=score))
-        self.refresh_tree()
+        if len(self.results) > MAX_RESULTS:
+          # Drop the lowest-scoring entry so the list stays bounded (and the
+          # best levels are kept) on long runs that report many candidates.
+          worst = min(range(len(self.results)), key=lambda i: self.results[i]['score'])
+          self.results.pop(worst)
+        # Redraw is batched to once per poll tick (see poll), so a burst of
+        # candidates does not trigger one full tree rebuild each.
+        self._tree_dirty = True
       if self.target_score and score >= self.target_score and self.runner and not self.runner.stopped:
         self.stop_reason = f'Target score {self.target_score} reached.'
         self.runner.stop()

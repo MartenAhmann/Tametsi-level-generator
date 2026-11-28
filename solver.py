@@ -22,6 +22,8 @@ Assumptions/conditions:
 * Revealing a mine means immediate failure.
 """
 
+import time
+
 
 def cells_to_binary(cells):
   num = 0
@@ -75,13 +77,18 @@ class Puzzle(object):
   ]
   """
 
-  def __init__(self, board, revealed, constraints, verbose=False, max_inexact_stages=-1):
+  def __init__(self, board, revealed, constraints, verbose=False, max_inexact_stages=-1, time_limit=0):
     self.board = board
     self.revealed = revealed
     self.og_constraints = constraints
     self.constraints = self.convert_constraints(constraints)
     self.verbose = verbose
     self.max_inexact_stages = max_inexact_stages
+    # Failsafe: give up on a single solve after this many seconds (0 = no limit).
+    # A timed-out solve is reported as unsolved, so the candidate is skipped.
+    self.time_limit = time_limit
+    self._deadline = None
+    self._timed_out = False
 
     self.flagged = []
     self.newly_revealed = []
@@ -201,6 +208,9 @@ class Puzzle(object):
       print()
 
     while num <= max(left_index):
+      if self._deadline and time.monotonic() > self._deadline:
+        self._timed_out = True
+        break
       if num not in left_index or num not in right_index:
         seen = seen | num
         num *= 2
@@ -305,8 +315,13 @@ class Puzzle(object):
     inexact_stages = self.max_inexact_stages
     finished = False
     summary = []
+    self._timed_out = False
+    self._deadline = time.monotonic() + self.time_limit if self.time_limit else None
 
     while not finished:
+      if self._deadline and time.monotonic() > self._deadline:
+        self._timed_out = True
+        break  # time budget exhausted: leave ineqs unsolved
       finished = True
 
       # Stage: adjust
@@ -453,6 +468,7 @@ class Puzzle(object):
       revealed=binary_to_cells(revealed),
       flagged=binary_to_cells(flagged),
       summary=summary,
+      timed_out=self._timed_out,
     )
 
     return result

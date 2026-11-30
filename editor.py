@@ -15,8 +15,8 @@ generator) wherever four octagons meet, so only the octagons are drawn and saved
 All are saved through custom_levels.save_shape and turned into a board by the
 'custom' template.
 
-Pure tkinter: no Pillow needed to build or save a shape. Saving a preview
-thumbnail is best-effort and simply skipped if the renderer is unavailable.
+Pure tkinter (standard library only). Only the shape JSON is saved; the GUI
+draws a custom shape's thumbnail live when it is shown.
 """
 
 import os
@@ -58,7 +58,7 @@ TILE_REVEALED = '#333333'
 SELECT_LINE = '#4a78d6'  # highlight for the selected tile-shape thumbnail
 
 # Tametsi's color-hint hues, as (name, hex). These mirror render.py's COLOR_MAP
-# (kept here as hex strings so the editor needs no Pillow just to show swatches).
+# (kept here as hex strings so the editor does not need render.py for swatches).
 COLOR_HEXES = [
   ('RED', '#d64545'),
   ('ORANGE', '#e08a2e'),
@@ -851,18 +851,7 @@ class LevelEditor(tk.Toplevel):
       self._show_message('Save failed', str(error))
       return
 
-    self._save_thumbnail(name, path)
-
     if self.on_saved:
       self.on_saved(name, path)
     self._show_message('Saved', f'Custom level "{name}" saved.')
     self.destroy()
-
-  @staticmethod
-  def _save_thumbnail(name, path):
-    """Best-effort preview PNG; silently skipped if the renderer is unavailable."""
-    try:
-      import render
-      render.ensure_custom_render(name, path)
-    except Exception:  # noqa: BLE001 - a missing Pillow etc. just means no thumbnail
-      pass

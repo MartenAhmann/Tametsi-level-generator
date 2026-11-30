@@ -29,37 +29,31 @@ try:
 except ImportError:  # the core (without the window) stays importable
   tk = None
 
-# Rendering is optional: without Pillow the clone picker falls back to a plain
-# name dropdown and no previews, but the rest of the window still works.
-try:
-  import render
-  from PIL import Image, ImageTk
-  HAVE_RENDER = True
-except Exception:  # noqa: BLE001 - any import trouble just disables the previews
-  render = None
-  Image = ImageTk = None
-  HAVE_RENDER = False
+# render.py needs only the standard library. The picker reads the checked-in
+# thumbnail PNGs of the bonus levels and templates (python render.py);
+# custom shapes and the selection preview are drawn live.
+import render
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE_DIR, 'gui_config.json')
 
-THUMB_PX = 104     # thumbnail size in the clone picker gallery
+THUMB_PX = render.THUMB_PX  # thumbnail size in the picker gallery
 PREVIEW_PX = 150   # size of the preview next to the file field
 
 # Grid-based templates shown at the top of the picker. Each maps the internal
-# generator name to (display label, size hint, template-image file name). The
-# image files live in render.TEMPLATE_IMG_DIR ('Template Images'). 'clone' is
+# generator name to (display label, size hint); the thumbnail is the PNG at
+# render.template_thumb_path(name). 'clone' is
 # not listed here: it is chosen by picking one of the bonus levels below the
 # separator in the picker (each reuses that level's shape).
 GRID_TEMPLATES = {
-  'combination_lock': ('Combination Lock', 'n x n grid', 'Combination Lock.png'),
-  'cl_corner_bite': ('CL Corner Bite', 'n x n grid, one corner revealed', 'CL Corner Bite.png'),
-  'holey': ('Holey', 'size n gives a (2n+1) x (2n+1) grid', 'Holey.png'),
-  'l_shape_grid': ('L-Shape Grid', 'recursive L shape, uses size + depth', 'L-Shape Grid.png'),
-  'octagons': ('Octagons', 'n x n octagons with diamond connectors', 'Octagons.png'),
-  'cross': ('Cross', 'plus shape, size n gives a 3n x 3n cross', 'Cross.png'),
-  'diamond': ('Diamond', 'diamond of radius n ((2n+1) wide)', 'Diamond.png'),
-  'hexagon': ('Hexagon', 'honeycomb of radius n', 'Hexagon.png'),
+  'combination_lock': ('Combination Lock', 'n x n grid'),
+  'cl_corner_bite': ('CL Corner Bite', 'n x n grid, one corner revealed'),
+  'holey': ('Holey', 'size n gives a (2n+1) x (2n+1) grid'),
+  'l_shape_grid': ('L-Shape Grid', 'recursive L shape, uses size + depth'),
+  'octagons': ('Octagons', 'n x n octagons with diamond connectors'),
+  'cross': ('Cross', 'plus shape, size n gives a 3n x 3n cross'),
+  'diamond': ('Diamond', 'diamond of radius n ((2n+1) wide)'),
+  'hexagon': ('Hexagon', 'honeycomb of radius n'),
 }
 
 # Templates that take a second 'depth' argument in addition to the size. For all
@@ -339,7 +333,7 @@ class App:
     self.choice_var = tk.StringVar(value='')  # label of the current selection
 
     # Picker state
-    self._thumb_cache = {}    # png path -> PhotoImage for the gallery (kept to avoid GC)
+    self._thumb_cache = {}    # png path / (json, mtime) -> PhotoImage (kept to avoid GC)
     self._preview_image = None
     self._picker = None       # the open gallery window, if any
     self._editor = None       # the open level editor window, if any
@@ -554,60 +548,64 @@ class App:
 
   def update_preview(self):
     """Show a rendering of the current selection (template shape or clone level)."""
-    if not HAVE_RENDER:
-      return
-    img = None
-    try:
-      template = self.template_var.get()
-      if template == 'clone':
-        path = self.file_var.get().strip().strip('"')
-        if path and os.path.isfile(path) and path.lower().endswith('.puz'):
-          img = render.render_file(path, px=PREVIEW_PX)
-      elif template == 'custom':
-        path = self.file_var.get().strip().strip('"')
-        if path and os.path.isfile(path) and path.lower().endswith('.json'):
-          img = render.render_custom(path, px=PREVIEW_PX)
-      else:
-        info = GRID_TEMPLATES.get(template)
-        if info:
-          png = os.path.join(render.TEMPLATE_IMG_DIR, info[2])
-          if os.path.isfile(png):
-            img = Image.open(png)
-            img.thumbnail((PREVIEW_PX, PREVIEW_PX), Image.LANCZOS)
-    except Exception:  # noqa: BLE001 - a bad/missing file just means no preview
-      img = None
-    if img is None:
-      self.preview.configure(image='')
-      self._preview_image = None
-      return
-    self._preview_image = ImageTk.PhotoImage(img)
-    self.preview.configure(image=self._preview_image)
+    template = self.template_var.get()
+    if template in FILE_TEMPLATES:
+      source = self.file_var.get().strip().strip('"')
+    elif template in GRID_TEMPLATES:
+      source = template
+    else:
+      source = None
+    photo = self._render_photo(source, PREVIEW_PX) if source else None
+    self._preview_image = photo
+    self.preview.configure(image=photo if photo else '')
 
-  def _thumb(self, png_path):
-    """Cached gallery thumbnail (PhotoImage) for a pre-rendered PNG, or None."""
-    if png_path in self._thumb_cache:
-      return self._thumb_cache[png_path]
-    photo = None
+  def _render_photo(self, source, px):
+    """Draw a PhotoImage of side `px` for `source`, or None if it cannot be drawn.
+
+    `source` is a .puz file (bonus level / clone), a .json custom shape, or the
+    generator name of a board template."""
+    if source not in GRID_TEMPLATES and not (
+        source.lower().endswith(('.puz', '.json')) and os.path.isfile(source)):
+      return None
     try:
-      if os.path.isfile(png_path):
-        img = Image.open(png_path)
-        img.thumbnail((THUMB_PX, THUMB_PX), Image.LANCZOS)
-        photo = ImageTk.PhotoImage(img)
-    except Exception:  # noqa: BLE001 - skip thumbnails that fail to load
-      photo = None
-    self._thumb_cache[png_path] = photo
-    return photo
+      img = render.render_source(source, px=px)
+      return img.photo(master=self.root) if img is not None else None
+    except Exception:  # noqa: BLE001 - a bad/missing file just means no picture
+      return None
+
+  def _thumb(self, png_path, source):
+    """Cached gallery thumbnail (PhotoImage) read from a checked-in PNG, or None.
+
+    If the PNG is missing (e.g. a new bonus level before `python render.py` was
+    re-run), the thumbnail is drawn live from `source` instead."""
+    if png_path not in self._thumb_cache:
+      try:
+        photo = tk.PhotoImage(master=self.root, file=png_path)
+      except (tk.TclError, OSError):  # missing/unreadable file: draw it live
+        photo = self._render_photo(source, THUMB_PX)
+      self._thumb_cache[png_path] = photo
+    return self._thumb_cache[png_path]
+
+  def _custom_thumb(self, json_path):
+    """Live-drawn thumbnail of a custom shape, cached in memory by the file's
+    modification time so an edited shape gets a fresh picture."""
+    try:
+      key = (json_path, os.path.getmtime(json_path))
+    except OSError:
+      return None
+    if key not in self._thumb_cache:
+      # Forget older pictures of this shape (from before it was edited).
+      for old in [k for k in self._thumb_cache
+                  if isinstance(k, tuple) and k[0] == json_path]:
+        del self._thumb_cache[old]
+      self._thumb_cache[key] = self._render_photo(json_path, THUMB_PX)
+    return self._thumb_cache[key]
 
   def open_picker(self):
     """A gallery of: your Custom shapes (with a button to open the level editor),
     then the board templates, then every Tametsi bonus level. Picking a template
     selects it (size still applies); picking a bonus level or a custom shape
-    reuses that shape (the generator fills the mines).
-
-    Previews need Pillow; without it the picker still opens (so the editor stays
-    reachable) but shows plain text cells and hides the bonus levels (whose
-    listing lives in the render module)."""
-    previews = HAVE_RENDER
+    reuses that shape (the generator fills the mines)."""
     if self._picker is not None and self._picker.winfo_exists():
       self._picker.lift()
       return
@@ -662,14 +660,8 @@ class App:
       row += 1
     custom_cells = []
     for name, json_path in custom_levels.list_shapes():
-      thumb = None
-      if previews:
-        try:
-          thumb = self._thumb(render.ensure_custom_render(name, json_path))
-        except Exception:  # noqa: BLE001 - a bad shape just shows without a thumbnail
-          thumb = None
       custom_cells.append(
-        (name, thumb, lambda n=name, p=json_path: self.select_custom(n, p),
+        (name, self._custom_thumb(json_path), lambda n=name, p=json_path: self.select_custom(n, p),
          lambda e, n=name: self._custom_context_menu(e, n)))
     row = self._picker_cells(frame, row, custom_cells, columns)
 
@@ -680,32 +672,26 @@ class App:
     # Board templates.
     row = self._picker_header(frame, row, 'Templates (size adjustable)', columns)
     template_cells = []
-    for name, (label, _hint, img_file) in GRID_TEMPLATES.items():
-      thumb = None
-      if previews:
-        thumb = self._thumb(os.path.join(render.TEMPLATE_IMG_DIR, img_file))
+    for name, (label, _hint) in GRID_TEMPLATES.items():
       template_cells.append(
-        (label, thumb, lambda n=name: self.select_template(n)))
+        (label, self._thumb(render.template_thumb_path(name), name), lambda n=name: self.select_template(n)))
     row = self._picker_cells(frame, row, template_cells, columns)
 
-    # Separator, then the Tametsi bonus levels below it (previews only - the
-    # listing lives in the render module, which needs Pillow to import).
+    # Separator, then the Tametsi bonus levels below it.
     ttk.Separator(frame, orient='horizontal').grid(
       row=row, column=0, columnspan=columns, sticky='ew', pady=10)
     row += 1
 
     row = self._picker_header(frame, row, 'Tametsi bonus levels', columns)
-    bonus = render.list_bonus_puzzles() if previews else []
+    bonus = render.list_bonus_puzzles()
     if not bonus:
-      note = ('No bonus levels were found.' if previews
-              else 'Previews need Pillow ("pip install Pillow") - bonus levels hidden.')
-      ttk.Label(frame, text=note).grid(row=row, column=0, columnspan=columns, pady=6)
+      ttk.Label(frame, text='No bonus levels were found.').grid(
+        row=row, column=0, columnspan=columns, pady=6)
     else:
       bonus_cells = []
       for name, puz_path in bonus:
-        png = render.ensure_render(name, puz_path)
         bonus_cells.append(
-          (name, self._thumb(png),
+          (name, self._thumb(render.bonus_thumb_path(name), puz_path),
            lambda n=name, p=puz_path: self.select_bonus(n, p)))
       self._picker_cells(frame, row, bonus_cells, columns)
 
@@ -813,7 +799,6 @@ class App:
       self._show_message('Delete failed', str(error),
                          over=self._picker or self.root)
       return
-    self._thumb_cache.pop(custom_levels.render_path_for(name), None)
     # If the deleted shape was the current selection, clear it.
     template = self.template_var.get()
     if template == 'custom' and os.path.abspath(self.file_var.get()) == \
@@ -867,7 +852,6 @@ class App:
 
   def _on_custom_saved(self, name, json_path):
     """After the editor saves a shape, select it as the current level."""
-    self._thumb_cache.pop(custom_levels.render_path_for(name), None)
     self.select_custom(name, json_path)
 
   def _close_picker(self):
